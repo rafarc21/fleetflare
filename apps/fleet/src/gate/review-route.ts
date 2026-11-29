@@ -129,9 +129,11 @@ export async function runReviewStart(
   // failed launch REUSES the task createTask already filed (board.ts's
   // findByKey), never filing a second one. The task deliberately stays open
   // on a failed launch: a closed task would come back from that same lookup
-  // and hand the retry dead work, and the next review of a NEW head files a
-  // NEW task (different key) while the dead one is closed by the reviewer
-  // never reporting it.
+  // and hand the retry dead work. A task left dead (launch failed, never
+  // retried) is never closed by anything here — it stays on the board as a
+  // submitted review nobody will do until the next review of a NEW head
+  // files its own task; the board's own reap/stale handling and the operator
+  // are what eventually clear it.
   const task = await board.createTask(input.repo, {
     ...reviewBrief(input.repo, input.pr, input.axis, blocking),
     assignee: reviewerId,

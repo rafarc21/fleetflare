@@ -520,19 +520,20 @@ export function reviewDeps(
   const spawnDepsFor = { ...spawnDeps(env, fetchFile, resolveBrief), ...over };
   // #1469 FIX: a replaced reviewer is spawned with `freshSession: true` — each
   // review starts a fresh claude session, never `--continue`ing the previous
-  // review's conversation. Only the replace path sets it; a first spawn has no
-  // prior session to skip anyway.
-  // #1469 FIX: a replaced reviewer is spawned with `freshSession: true` — each
-  // review starts a fresh claude session, never `--continue`ing the previous
-  // review's conversation. Only the replace path sets it; a first spawn has no
-  // prior session to skip anyway.
+  // review's conversation — and `discardSession: true`, because a reviewer
+  // whose last stop was an involuntary platform replacement with a long
+  // transcript would otherwise be REFUSED (provision.ts's
+  // freshSessionInvoluntaryRefusal). A review session is disposable. Only
+  // the replace path sets these; a first spawn has no prior session anyway.
   const spawnReviewer = async (
     deps: SpawnDeps, repo: string, segment: string, leadType: "claude" | "glm", task: number,
-    opts: { freshSession?: boolean } = {},
+    opts: { freshSession?: boolean; discardSession?: boolean } = {},
   ): Promise<Response> => {
     const parent: SpawnParent = { id: OPERATOR_ID, role: OPERATOR_ID, repo: segment, repoSlug: repo };
     return runSpawn(deps, parent, {
-      role: REVIEWER_ROLE, repo, leadType, task, ...(opts.freshSession === true ? { freshSession: true } : {}),
+      role: REVIEWER_ROLE, repo, leadType, task,
+      ...(opts.freshSession === true ? { freshSession: true } : {}),
+      ...(opts.discardSession === true ? { discardSession: true } : {}),
     });
   };
   const idOf = async (res: Response): Promise<string> => {
@@ -591,7 +592,7 @@ export function reviewDeps(
       const restore = await claimDeadReviewerRow(env, action.studioId);
       let spawnRes: Response;
       try {
-        spawnRes = await spawnReviewer(spawnDepsFor, repo, segment, leadType, task, { freshSession: true });
+        spawnRes = await spawnReviewer(spawnDepsFor, repo, segment, leadType, task, { freshSession: true, discardSession: true });
       } catch (err) {
         // A THROWN spawn (provision failed) is a refusal too: restore the row
         // so the fleet keeps its record of the reviewer, then propagate.
@@ -702,11 +703,12 @@ export async function handleFleetSpawn(
   return runSpawn(deps, parent, stripFreshSession(body));
 }
 
-/** Drop `freshSession` from an HTTP spawn body. The review route sets it on
- *  its own internal runSpawn call, never through this surface. */
+/** Drop `freshSession`/`discardSession` from an HTTP spawn body. The review
+ *  route sets them on its own internal runSpawn call, never through this
+ *  surface. */
 function stripFreshSession(body: unknown): unknown {
   if (typeof body !== "object" || body === null) return body;
-  const { freshSession: _dropped, ...rest } = body as Record<string, unknown>;
+  const { freshSession: _fresh, discardSession: _discard, ...rest } = body as Record<string, unknown>;
   return rest;
 }
 

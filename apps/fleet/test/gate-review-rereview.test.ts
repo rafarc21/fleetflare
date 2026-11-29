@@ -203,13 +203,13 @@ describe("runReviewStart — reviewer mid-bring-up (#1469 FIX)", () => {
 });
 
 describe("runReviewStart — replaced reviewer starts fresh (#1469 FIX)", () => {
-  it("a replaced reviewer is provisioned with freshSession (never --continue the last review)", async () => {
+  it("a replaced reviewer is provisioned with freshSession AND discardSession", async () => {
     await recordStudio(env, row({ id: REVIEWER, state: "stopped", repoSlug: REPO }));
-    const fresh: boolean[] = [];
+    const got: { freshSession: boolean; discardSession: boolean }[] = [];
     const d = reviewDeps(env, async () => { throw new Error("no blueprint fetch in this test"); }, async () => ({ ok: true as const, value: "" }), {
       fetchPolicy: async () => ({ org: { edges: { operator: ["reviewer"] }, gates: {} }, roles: ["reviewer"] }),
       provisionChild: async (childId: string, cfg) => {
-        fresh.push(cfg.freshSession === true);
+        got.push({ freshSession: cfg.freshSession === true, discardSession: cfg.discardSession === true });
         const status = row({ id: childId, state: "running", repoSlug: REPO });
         await recordStudio(env, status);
         return status;
@@ -218,6 +218,11 @@ describe("runReviewStart — replaced reviewer starts fresh (#1469 FIX)", () => 
     }, async () => ({ ok: true as const }));
     const r = await runReviewStart(port(), board(), d.spawn, index(), d.reviewerRows, { repo: REPO, pr: 51 });
     expect(r.kind).toBe("started");
-    expect(fresh).toEqual([true]);
+    // freshSession: never --continue the last review's conversation.
+    // discardSession: a reviewer whose last stop was an involuntary platform
+    // replacement with a long transcript would otherwise be REFUSED
+    // (provision.ts's freshSessionInvoluntaryRefusal) and every later
+    // replace-path review would fail. A review session is disposable.
+    expect(got).toEqual([{ freshSession: true, discardSession: true }]);
   });
 });

@@ -834,11 +834,17 @@ export async function runSpawn(deps: SpawnDeps, parent: SpawnParent, body: unkno
   // so an instance-1 spawn sends the byte-identical RPC payload it sent before
   // issue #269 existed.
   //
-  // #1469 FIX: `freshSession` rides the same internal body, consumed by the
-  // review route's REPLACE path only — a replaced reviewer starts each review
-  // with a fresh session, never `--continue`'ing the previous review's
-  // conversation. Absent for every other caller, byte-identical payload.
+  // #1469 FIX: `freshSession`/`discardSession` ride the same internal body,
+  // consumed by the review route's REPLACE path only — a replaced reviewer
+  // starts each review with a fresh session, never `--continue`'ing the
+  // previous review's conversation. `discardSession` is required with it: a
+  // reviewer whose last stop was an involuntary replacement and whose
+  // transcript passes the line threshold would otherwise be REFUSED
+  // (provision.ts's freshSessionInvoluntaryRefusal), and a review session is
+  // disposable, so the discard is always the right answer here. Absent for
+  // every other caller, byte-identical payload.
   const wantsFreshSession = (body as { freshSession?: unknown } | null)?.freshSession === true;
+  const wantsDiscardSession = (body as { discardSession?: unknown } | null)?.discardSession === true;
   let status: StudioStatus;
   try {
     status = await deps.provisionChild(claimed.full, {
@@ -859,6 +865,7 @@ export async function runSpawn(deps: SpawnDeps, parent: SpawnParent, body: unkno
       // only once this write has actually landed.
       ...(childLeadType === undefined ? {} : { leadType: childLeadType }),
       ...(wantsFreshSession ? { freshSession: true } : {}),
+      ...(wantsDiscardSession ? { discardSession: true } : {}),
     });
   } catch (err) {
     // A provision that threw may have left nothing but the placeholder: free
