@@ -334,7 +334,10 @@ path — it spawns a read-only reviewer studio in a cloud container and posts a
 subagents are the fallback, only when the repo is not opted in (`review` in
 its gate block) or a human needs to see the diff. One reviewer per head sha,
 15 min cap; `gate/review` is separate from `gate/verdict`, so an advisory
-review never blocks a merge the gate itself certified.
+review never blocks a merge the gate itself certified. Each repo keeps ONE
+reviewer row (`<repo>--reviewer`): a stopped one is replaced on the next
+review, a running one reused by wake, so re-review works after the first
+reviewer stops.
 
 **Gate:** one serialized queue under a lock file, detached so it survives
 the end of your own turn. **Gate the MERGE RESULT, not the branch**:

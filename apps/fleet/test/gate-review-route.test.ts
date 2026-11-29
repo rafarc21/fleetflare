@@ -40,28 +40,31 @@ function index(record?: { headSha: string; studioId: string; task: number }): Re
 
 const spawn = vi.fn(async () => "acme--reviewer");
 
+/** No reviewer row exists in these pure-route tests — every case spawns. */
+const noRows = vi.fn(async () => [] as { id: string; state: string }[]);
+
 describe("runReviewStart (#1469)", () => {
   it("disabled repo -> noop", async () => {
-    const r = await runReviewStart(port(null, ["src/a.ts"]), board(), spawn, index(), { repo: REPO, pr: 1 });
+    const r = await runReviewStart(port(null, ["src/a.ts"]), board(), spawn, index(), noRows, { repo: REPO, pr: 1 });
     expect(r.kind).toBe("noop");
     expect(spawn).not.toHaveBeenCalled();
   });
   it("docs-only diff -> noop, posts neutral", async () => {
     const p = port({ enabled: true, blockingPaths: [], lead: "claude" }, ["README.md"]);
-    const r = await runReviewStart(p, board(), spawn, index(), { repo: REPO, pr: 1 });
+    const r = await runReviewStart(p, board(), spawn, index(), noRows, { repo: REPO, pr: 1 });
     expect(r.kind).toBe("noop");
     expect(p.status.post).toHaveBeenCalledWith("tok", REPO, HEAD, "success", "skipped: docs/lockfile-only diff");
     expect(spawn).not.toHaveBeenCalled();
   });
   it("a head already carrying a status -> already", async () => {
     const p = port({ enabled: true, blockingPaths: [], lead: "claude" }, ["src/a.ts"], "success");
-    const r = await runReviewStart(p, board(), spawn, index(), { repo: REPO, pr: 1 });
+    const r = await runReviewStart(p, board(), spawn, index(), noRows, { repo: REPO, pr: 1 });
     expect(r.kind).toBe("already");
     expect(spawn).not.toHaveBeenCalled();
   });
   it("a live run of the same head in the index -> already (no second reviewer)", async () => {
     const p = port({ enabled: true, blockingPaths: [], lead: "claude" }, ["src/a.ts"]);
-    const r = await runReviewStart(p, board(), spawn, index({ headSha: HEAD, studioId: "acme--reviewer", task: 1 }), { repo: REPO, pr: 1 });
+    const r = await runReviewStart(p, board(), spawn, index({ headSha: HEAD, studioId: "acme--reviewer", task: 1 }), noRows, { repo: REPO, pr: 1 });
     expect(r.kind).toBe("already");
     expect(spawn).not.toHaveBeenCalled();
   });
@@ -69,9 +72,9 @@ describe("runReviewStart (#1469)", () => {
     const p = port({ enabled: true, blockingPaths: ["migrations/**"], lead: "deepseek" }, ["migrations/1.sql"]);
     const b = board();
     const ix = index();
-    const r = await runReviewStart(p, b, spawn, ix, { repo: REPO, pr: 7, axis: "security" });
+    const r = await runReviewStart(p, b, spawn, ix, noRows, { repo: REPO, pr: 7, axis: "security" });
     expect(r.kind).toBe("started");
-    expect(spawn).toHaveBeenCalledWith(REPO, "reviewer", "glm", 42);
+    expect(spawn).toHaveBeenCalledWith(REPO, "reviewer", "glm", 42, { action: "spawn" });
     expect(b.createTask).toHaveBeenCalled();
     expect(ix.record).toHaveBeenCalledWith(REPO, 7, { headSha: HEAD, studioId: "acme--reviewer", task: 42 });
     expect(p.status.post).toHaveBeenCalledWith("tok", REPO, HEAD, "pending", "review in progress");
@@ -122,6 +125,7 @@ describe("handleReviewRoute (#1469)", () => {
     board: board("ok"),
     spawn,
     index: index(),
+    reviewerRows: noRows,
   };
   it("start returns started with the studio id", async () => {
     const req = new Request("https://worker/studio/review/start", {

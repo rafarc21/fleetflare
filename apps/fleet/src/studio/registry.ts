@@ -54,6 +54,48 @@ export async function claimStudioRow(
 }
 
 /**
+ * #1469 FIX: claim a DEAD reviewer row for replacement, atomically. The review
+ * start route replaces a stopped/degraded reviewer with a fresh spawn of the
+ * same id — runSpawn's exists check and its D1 claim both refuse an id whose
+ * row still sits in the registry. Deleting unconditionally is a race: two
+ * concurrent starts both read "stopped", both delete, and the second deletes
+ * the FIRST's just-provisioned row, leaving two provisions and one DO.
+ *
+ * So the delete is a compare-and-delete in one statement: it removes the row
+ * only while it still reads stopped or degraded, and D1 serializes writes, so
+ * exactly one of two racing starts wins. Resolves to a restore thunk (put the
+ * row back) on a win, or null for the loser. The restore lets the caller undo
+ * a claim whose spawn was then REFUSED (capacity, org, a bad brief), so a
+ * refusal never loses the record of a container that may still be running —
+ * it is a conditional put-back, only while the row is absent.
+ */
+export async function claimDeadReviewerRow(
+  env: Env, id: string, now: number = Date.now(),
+): Promise<(() => Promise<void>) | null> {
+  const key = studioKey(id);
+  const row = await env.DB.prepare(`SELECT value FROM fleet_state WHERE key = ?`).bind(key)
+    .first<{ value: string }>();
+  if (row === null) return null;
+  const status = JSON.parse(row.value) as StudioStatus;
+  if (status.state !== "stopped" && status.state !== "degraded") return null;
+  // Compare-and-delete on the EXACT value just read: a concurrent writer that
+  // changed the row (a provision landing, a second start's claim) makes this
+  // change nothing, and the caller is the loser. Same discipline claimStudioRow's
+  // release already uses.
+  const res = await env.DB
+    .prepare(`DELETE FROM fleet_state WHERE key = ? AND value = ?`)
+    .bind(key, row.value)
+    .run();
+  if (res.meta.changes !== 1) return null;
+  return async () => {
+    await env.DB
+      .prepare(`INSERT INTO fleet_state (key, value, ts) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING`)
+      .bind(key, row.value, now)
+      .run();
+  };
+}
+
+/**
  * Issue #59 review round 1 (M1): resume's claim. One conditional UPDATE flips
  * the row `stopped` -> `provisioning`; D1 serializes writes, so of two racing
  * resumes exactly one sees `changes === 1`. Resolves to the release (flip

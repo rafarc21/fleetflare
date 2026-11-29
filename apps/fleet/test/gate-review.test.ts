@@ -3,7 +3,7 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   docsOrLockfileOnly, reviewVerdict, decideReviewStart, reviewLeadType, reviewBlocking,
-  postReviewStatus, REVIEW_PENDING_DESCRIPTION, REVIEW_STATUS_CONTEXT, type ReviewStatusPort,
+  postReviewStatus, reviewerAction, REVIEW_PENDING_DESCRIPTION, REVIEW_STATUS_CONTEXT, type ReviewStatusPort,
 } from "../src/gate/review";
 
 const BLOCKING = ["migrations/**", "scripts/deploy/**"];
@@ -100,6 +100,35 @@ describe("postReviewStatus (#1469)", () => {
     const p = port({ get: vi.fn(async () => ({ state: "pending", description: "other" })) });
     await expect(postReviewStatus(p, "acme/example", "c".repeat(40), { state: "success", description: "ok" }))
       .rejects.toThrow(/gate\/review POST failed/);
+  });
+});
+
+describe("reviewerAction (#1469 FIX)", () => {
+  const stoppedRow = { id: "example--reviewer", state: "stopped" as const };
+  const runningRow = { id: "example--reviewer", state: "running" as const };
+
+  it("no row -> spawn a fresh reviewer", () => {
+    expect(reviewerAction([], "example--reviewer")).toEqual({ action: "spawn" });
+  });
+  it("a stopped reviewer row -> replace it (re-provision, same one row)", () => {
+    expect(reviewerAction([stoppedRow], "example--reviewer"))
+      .toEqual({ action: "replace", studioId: "example--reviewer" });
+  });
+  it("a running reviewer -> reuse it (one instance, no second row)", () => {
+    expect(reviewerAction([runningRow], "example--reviewer"))
+      .toEqual({ action: "reuse", studioId: "example--reviewer" });
+  });
+  it("a row for another repo's reviewer is not ours", () => {
+    expect(reviewerAction([{ id: "other--reviewer", state: "stopped" as const }], "example--reviewer"))
+      .toEqual({ action: "spawn" });
+  });
+  it("a degraded reviewer -> replace it (cannot trust a degraded container)", () => {
+    expect(reviewerAction([{ id: "example--reviewer", state: "degraded" as const }], "example--reviewer"))
+      .toEqual({ action: "replace", studioId: "example--reviewer" });
+  });
+  it("a provisioning reviewer -> await its bring-up (its pending task is delivered when it comes up)", () => {
+    expect(reviewerAction([{ id: "example--reviewer", state: "provisioning" as const }], "example--reviewer"))
+      .toEqual({ action: "await-bringup", studioId: "example--reviewer" });
   });
 });
 
