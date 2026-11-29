@@ -2,10 +2,15 @@
 // repo. Pinned against the REAL gate-config parser and the REAL blocking-path
 // matcher, so a malformed review field (which makes the whole gate block parse
 // null and breaks every PR) fails here first, not in production.
-import { describe, it, expect } from "bun:test";
-import { parseGateBlock, type GateConfig } from "../../src/gate/config";
-import { reviewBlocking } from "../../src/gate/review";
-import FLEET_JSON from "../../../../fleet.json";
+//
+// Lives in the vitest lane, not test/bun: adding a file to the bun lane
+// re-packs its shards by weight, and the new bun-5 packing put a
+// wrangler-spawning test right before local-spawn-cli.test.ts, which then
+// died on EBADF (epoll_ctl) in every gate attempt (#1492). Keep it here.
+import { describe, it, expect } from "vitest";
+import { parseGateBlock, type GateConfig } from "../src/gate/config";
+import { reviewBlocking } from "../src/gate/review";
+import FLEET_JSON from "../../../fleet.json";
 
 const BLOCKING_PATHS = [
   "apps/fleet/migrations/**",
