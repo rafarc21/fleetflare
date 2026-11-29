@@ -18,6 +18,7 @@ import { TERMINAL_PATH } from "./terminal";
 import { PASTE_MIME_EXT, PASTE_MAX_BYTES } from "./paste";
 import {
   listStudios, getStudioRow, recordStudio, expireBurnWindow, claimStudioRow, claimStoppedRow, withAccountResolution,
+  deleteStudioRow,
 } from "./registry";
 import { renderTerminalPage } from "./page";
 import { renderGridPage, scrubPreview, type GridCard } from "./grid";
@@ -41,7 +42,7 @@ import { juniorEnabled } from "../junior/gate";
 import { resolveBringupEnv, type ProvisionDeps } from "./provision";
 import { localRowStatus } from "./local-spawn";
 import type { Observed } from "./observed";
-import { logWakeOutcome } from "./wake";
+import { logWakeOutcome, type WakeOutcome } from "./wake";
 import {
   threwInsideDurableObject, runtimeFlags, errorMessage, durableObjectUnreachable, launchOrStartRefusalResponse,
 } from "./rpc-failure";
@@ -58,8 +59,9 @@ import { writeFleetAccountUsage, readOneAccountUsage } from "./account-usage-sto
 import { countWorkerExceptions } from "../exceptions";
 import { handleModelsRoute } from "../llm/models-route";
 import { handleGateRoute } from "../gate/routes";
-import { handleReviewRoute, type ReviewBoard, type ReviewPort, type ReviewRunIndex } from "../gate/review-route";
-import { REVIEW_STATUS_CONTEXT } from "../gate/review";
+import { handleReviewRoute, type ReviewBoard, type ReviewPort, type ReviewRouteDeps, type ReviewRunIndex } from "../gate/review-route";
+import { REVIEW_STATUS_CONTEXT, REVIEWER_ROLE, reviewerAction, type ReviewerAction } from "../gate/review";
+import { assignDigest } from "../board/assign-wake";
 import { parseGateRunnerRepos } from "../gate/config";
 import { loadGateConfig } from "../gate/load-config";
 import { fleetJsonReader } from "../gate/fleet-json";
@@ -500,22 +502,89 @@ function reviewBoard(env: Env): ReviewBoard {
       if (!shown.ok) return undefined;
       return findLatestResultEnvelope(shown.value.comments)?.payload.status;
     },
+    closeOrphanTask: async (repo, task) => {
+      await api.closeIssue(repo, task, "not_planned");
+    },
   };
 }
 
-/** #1469: the reviewer spawn — the operator's own /studio/spawn, reusing the
- *  existing spawn path (same org chart, same role check, same provision). */
-function reviewSpawn(env: Env, fetchFile: BlueprintFetch, resolveBrief: BriefResolve) {
-  return async (repo: string, role: string, leadType: "claude" | "glm", task: number): Promise<string> => {
-    const deps = spawnDeps(env, fetchFile, resolveBrief);
+/** #1469 FIX: the review route's REAL deps, in one place, with the three
+ *  ports a container test cannot run (org policy, the DO provision, the
+ *  maestro wake) overridable. The real spawnDeps and the real review index
+ *  are kept, so a test that reaches this exercises runSpawn's OWN exists
+ *  check — the check a fake always-succeeding spawn hid. */
+export function reviewDeps(
+  env: Env, fetchFile: BlueprintFetch, resolveBrief: BriefResolve,
+  over: Partial<SpawnDeps> = {},
+  wakeReviewer: (studioId: string, prompt: string) => Promise<WakeOutcome> = async (studioId, prompt) =>
+    (await getStudioStubForRow(env, { id: studioId, doClass: realDoClassForRole(env, REVIEWER_ROLE) }))
+      .wakeStudioOnAssignment(prompt),
+): ReviewRouteDeps {
+  const spawnDepsFor = { ...spawnDeps(env, fetchFile, resolveBrief), ...over };
+  const spawn = async (
+    repo: string, _role: string, leadType: "claude" | "glm", task: number, action: ReviewerAction,
+  ): Promise<string> => {
     const segment = repoIdSegment(repo.split("/")[1] ?? repo);
     if (segment === null) throw new Error(`review: repo ${repo} cannot name a reviewer studio`);
+    if (action.action === "reuse") {
+      // A live reviewer already holding a container: deliver the brief by
+      // wake, never a second one. The DO's own gates (stopped, pane, limit
+      // modal) still apply inside wakeStudioOnAssignment.
+      const prompt = assignDigest({ number: task, title: `review ${repo}` });
+      const outcome = await wakeReviewer(action.studioId, prompt);
+      if (!outcome.ok) throw new Error(`review reuse wake failed: ${outcome.error ?? "no reason given"}`);
+      return action.studioId;
+    }
+    if (action.action === "await-bringup") {
+      // The reviewer is mid-bring-up. A wake now would be refused (no pane
+      // yet); the task was filed assigned to it, and bring-up delivers every
+      // submitted/working task to its own lead (openTasksNeedingRebrief), so
+      // this review is picked up when the container comes up.
+      return action.studioId;
+    }
+    if (action.action === "replace") {
+      // The dead reviewer's row must go before the same id can be spawned
+      // again — runSpawn's exists check and its D1 claim both count a stopped
+      // row as taken.
+      await deleteStudioRow(env, action.studioId);
+    }
     const parent: SpawnParent = { id: OPERATOR_ID, role: OPERATOR_ID, repo: segment, repoSlug: repo };
-    const res = await runSpawn(deps, parent, { role, repo, leadType, task });
+    let res = await runSpawn(spawnDepsFor, parent, { role: REVIEWER_ROLE, repo, leadType, task });
+    if (res.status === 409) {
+      // Two reviews of two PRs can race: both read "no row", both spawn, the
+      // D1 claim settles it and the loser gets this 409. Re-read the rows —
+      // a live reviewer the winner just provisioned is reused by wake, so
+      // both reviews still start. Any other 409 is a real refusal.
+      const reviewerId = `${segment}--${REVIEWER_ROLE}`;
+      const retry = reviewerAction(
+        (await listStudios(env)).filter((r) => r.id === reviewerId).map((r) => ({ id: r.id, state: r.state })),
+        reviewerId,
+      );
+      if (retry.action === "reuse") {
+        const prompt = assignDigest({ number: task, title: `review ${repo}` });
+        const outcome = await wakeReviewer(retry.studioId, prompt);
+        if (!outcome.ok) throw new Error(`review reuse wake failed: ${outcome.error ?? "no reason given"}`);
+        return retry.studioId;
+      }
+      // The winner is still provisioning: the filed task is delivered at its
+      // bring-up, so this review starts too — no wake.
+      if (retry.action === "await-bringup") return retry.studioId;
+      throw new Error(`review spawn failed: ${res.status} ${(await res.text()).slice(0, 200)}`);
+    }
     if (res.status !== 200) throw new Error(`review spawn failed: ${res.status} ${(await res.text()).slice(0, 200)}`);
     const status = (await res.json()) as { id?: string };
     if (typeof status.id !== "string") throw new Error("review spawn answered without a studio id");
     return status.id;
+  };
+  return {
+    port: reviewPort(env), board: reviewBoard(env), spawn, index: reviewRunIndex(env.DB),
+    reviewerRows: async (repo) => {
+      const segment = repoIdSegment(repo.split("/")[1] ?? repo);
+      if (segment === null) return [];
+      const reviewerId = `${segment}--${REVIEWER_ROLE}`;
+      return (await listStudios(env)).filter((r) => r.id === reviewerId)
+        .map((r) => ({ id: r.id, state: r.state }));
+    },
   };
 }
 
@@ -1244,12 +1313,7 @@ export async function handleStudio(
    * the repo's default branch, independent of FLEET_GATE_RUNNER.
    */
   if (url.pathname === "/studio/review/start" || url.pathname === "/studio/review/status") {
-    return handleReviewRoute(req, {
-      port: reviewPort(env),
-      board: reviewBoard(env),
-      spawn: reviewSpawn(env, fetchFile, resolveBrief),
-      index: reviewRunIndex(env.DB),
-    });
+    return handleReviewRoute(req, reviewDeps(env, fetchFile, resolveBrief));
   }
 
   /**

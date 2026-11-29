@@ -118,6 +118,37 @@ export function reviewSkipDescription(reason: "docs-or-lockfile"): string {
  *  description a review that neither passed nor blocked a path carries. */
 export const REVIEW_PENDING_DESCRIPTION = "review in progress";
 
+/** #1469 FIX: what the start route does about the reviewer studio, given the
+ *  registry rows for its id. Before the fix, reviewSpawn called runSpawn with
+ *  no instance and runSpawn 409s "studio exists" for ANY row — stopped rows
+ *  included — so a repo got exactly one review, ever. A repo keeps ONE
+ *  reviewer row for its whole life: a stopped/degraded one is REPLACED in
+ *  place, a live one is REUSED. `spawn` is the only case that adds a row. */
+export type ReviewerAction =
+  | { action: "spawn" }
+  | { action: "replace"; studioId: string }
+  /** A live container: deliver the brief by wake. */
+  | { action: "reuse"; studioId: string }
+  /** A container mid-bring-up: the filed task is delivered when it comes up,
+   *  so no wake is sent (a wake into a not-yet-provisioned pane is refused). */
+  | { action: "await-bringup"; studioId: string };
+
+/** The reviewer id's one row in the registry, or undefined. Only the exact
+ *  reviewer id counts — another repo's reviewer is a different id. */
+export function reviewerAction(
+  rows: readonly { id: string; state: string }[], reviewerId: string,
+): ReviewerAction {
+  const row = rows.find((r) => r.id === reviewerId);
+  if (row === undefined) return { action: "spawn" };
+  // A running container is woken with the new brief; one mid-bring-up gets
+  // the brief from the bring-up delivery itself. A stopped or degraded one
+  // cannot be woken (the DO refuses a stopped wake) and its container is
+  // gone or broken, so it is replaced — same one row, never a second.
+  if (row.state === "running") return { action: "reuse", studioId: row.id };
+  if (row.state === "provisioning") return { action: "await-bringup", studioId: row.id };
+  return { action: "replace", studioId: row.id };
+}
+
 /** The block that starts a review: the read-only reviewer role and the
  *  leadType the repo's `review.lead` maps to. */
 export const REVIEWER_ROLE = "reviewer";

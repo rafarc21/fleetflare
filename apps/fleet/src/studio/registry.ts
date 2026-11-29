@@ -54,6 +54,19 @@ export async function claimStudioRow(
 }
 
 /**
+ * #1469 FIX: delete one studio's registry row outright. The review start route
+ * replaces a STOPPED reviewer with a fresh spawn of the same id — runSpawn's
+ * exists check and its D1 claim both refuse an id whose row still sits in the
+ * registry, stopped or not, so the dead row must go first. Narrower than a
+ * destroy: a destroy also probes/rescues/syncs a live container, which a
+ * stopped row does not have; this is the registry write alone, for the one
+ * row the review feature itself owns.
+ */
+export async function deleteStudioRow(env: Env, id: string): Promise<void> {
+  await env.DB.prepare(`DELETE FROM fleet_state WHERE key = ?`).bind(studioKey(id)).run();
+}
+
+/**
  * Issue #59 review round 1 (M1): resume's claim. One conditional UPDATE flips
  * the row `stopped` -> `provisioning`; D1 serializes writes, so of two racing
  * resumes exactly one sees `changes === 1`. Resolves to the release (flip

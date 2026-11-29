@@ -5,8 +5,9 @@
 // no token, no fetch of self here.
 import {
   decideReviewStart, postReviewStatus, reviewBlocking, reviewLeadType,
-  reviewSkipDescription, reviewVerdict, REVIEW_PENDING_DESCRIPTION, REVIEWER_ROLE,
-  type ReviewAxis, type ReviewState, type ReviewStatusPort,
+  reviewSkipDescription, reviewVerdict, reviewerAction,
+  REVIEW_PENDING_DESCRIPTION, REVIEWER_ROLE,
+  type ReviewAxis, type ReviewState, type ReviewerAction, type ReviewStatusPort,
 } from "./review";
 import type { ReviewConfig } from "./config";
 import { repoIdSegment } from "../studio/repo";
@@ -29,11 +30,19 @@ export interface ReviewRunIndex {
 export interface ReviewBoard {
   createTask(repo: string, brief: { title: string; objective: string; outputFormat: string; boundaries: string; assignee: string; idempotencyKey: string }): Promise<number>;
   latestEnvelopeStatus(repo: string, task: number): Promise<string | undefined>;
+  /** #1469 FIX: close a review task whose reviewer never started. Best-effort:
+   *  the route logs a failure, never lets it mask the spawn error. */
+  closeOrphanTask(repo: string, task: number): Promise<void>;
 }
 
-/** The read-only reviewer spawn: one /studio/spawn-equivalent call. */
+/** The read-only reviewer launch, one call for all three #1469 FIX cases:
+ *  `spawn` (no row — a plain runSpawn, all its org/capacity/exists checks
+ *  intact), `replace` (a stopped/degraded row — the registry row is deleted
+ *  first, then the same spawn path names the same id) and `reuse` (a live
+ *  row — the task brief is delivered to the running reviewer by wake, no
+ *  container is built). Resolves to the reviewer studio id either way. */
 export type ReviewSpawn = (
-  repo: string, role: string, leadType: "claude" | "glm", task: number,
+  repo: string, role: string, leadType: "claude" | "glm", task: number, action: ReviewerAction,
 ) => Promise<string>;
 
 /** The real GitHub reads the start route needs, split out for tests. */
@@ -71,9 +80,12 @@ export function reviewBrief(repo: string, pr: number, axis: ReviewAxis | undefin
 }
 
 /** The start route: resolve the PR, decide (disabled / skip / already / run),
- *  spawn the reviewer + file its task, record the run, post a pending status. */
+ *  file the reviewer's task, launch the reviewer (spawn / replace / reuse,
+ *  #1469 FIX), record the run, post a pending status. A failed launch closes
+ *  the just-filed task so no orphan review work sits on the board. */
 export async function runReviewStart(
   port: ReviewPort, board: ReviewBoard, spawn: ReviewSpawn, index: ReviewRunIndex,
+  reviewerRows: (repo: string) => Promise<readonly { id: string; state: string }[]>,
   input: { repo: string; pr: number; axis?: ReviewAxis },
 ): Promise<ReviewStartResult> {
   const { headSha: head, baseSha } = await port.pr(input.repo, input.pr);
@@ -112,12 +124,27 @@ export async function runReviewStart(
   // any spawn or task write.
   const segment = repoIdSegment(input.repo.split("/")[1] ?? input.repo);
   if (segment === null) throw new Error(`review: repo ${input.repo} cannot name a reviewer studio`);
+  const reviewerId = `${segment}--${REVIEWER_ROLE}`;
+  // #1469 FIX: a stopped or live reviewer row must not block the next review.
+  // One reviewer row per repo: replace a dead one, reuse a live one.
+  const action = reviewerAction(await reviewerRows(input.repo), reviewerId);
   const task = await board.createTask(input.repo, {
     ...reviewBrief(input.repo, input.pr, input.axis, blocking),
-    assignee: `${segment}--${REVIEWER_ROLE}`,
+    assignee: reviewerId,
     idempotencyKey: `review-${segment}-${input.pr}-${head.slice(0, 8)}`,
   });
-  const studioId = await spawn(input.repo, REVIEWER_ROLE, reviewLeadType(config.lead), task);
+  let studioId: string;
+  try {
+    studioId = await spawn(input.repo, REVIEWER_ROLE, reviewLeadType(config.lead), task, action);
+  } catch (err) {
+    // The task was filed above; a launch that failed must not leave it open on
+    // the board as work no reviewer will ever do. Best-effort close, then the
+    // original error still propagates.
+    await board.closeOrphanTask(input.repo, task).catch((closeErr) => {
+      console.error(`review: orphan task #${task} close failed for ${input.repo}#${input.pr}`, closeErr);
+    });
+    throw err;
+  }
   await index.record(input.repo, input.pr, { headSha: head, studioId, task });
   // Best-effort pending: the verdict post is the authoritative one. A failed
   // pending is logged, never a second reviewer (the index row already holds
@@ -159,6 +186,9 @@ export interface ReviewRouteDeps {
   board: ReviewBoard;
   spawn: ReviewSpawn;
   index: ReviewRunIndex;
+  /** #1469 FIX: the registry rows for the repo's reviewer, so the start route
+   *  can decide spawn / replace / reuse. */
+  reviewerRows: (repo: string) => Promise<readonly { id: string; state: string }[]>;
 }
 
 /** Dispatches /studio/review/* to the start/status handlers. No auth here —
@@ -180,7 +210,7 @@ export async function handleReviewRoute(
       return j({ error: 'axis must be spec, standards or security' }, 400);
     }
     try {
-      const result = await runReviewStart(deps.port, deps.board, deps.spawn, deps.index, {
+      const result = await runReviewStart(deps.port, deps.board, deps.spawn, deps.index, deps.reviewerRows, {
         repo: body.repo, pr, axis: body.axis as ReviewAxis | undefined,
       });
       if (result.kind === "started") return j({ started: true, studioId: result.studioId, task: result.task });

@@ -277,3 +277,15 @@ opt-in, independent of the gate runner.
 5. **Cap:** 15 minutes per review, no loop. A review that never reports
    stays pending; the CLI polls to the cap and exits non-zero rather than
    blocking forever.
+6. **One reviewer row per repo, replaced or reused, never accumulated.**
+   The reviewer studio id is `<repo-short>--reviewer`. On a new review the
+   start route reads that id's registry row: no row spawns a fresh reviewer;
+   a stopped or degraded row is REPLACED (the row is deleted, the same id is
+   spawned again); a running or provisioning row is REUSED (the brief is
+   delivered to it by wake, no second container). So the second review of a
+   repo starts even after the first reviewer stopped, and the registry never
+   grows a row per review.
+7. **No orphan task on a failed launch.** The review task is filed before
+   the reviewer is launched; if the launch (spawn, replace or reuse wake)
+   fails, that task is closed so no review work sits open on the board that
+   no reviewer will do.
