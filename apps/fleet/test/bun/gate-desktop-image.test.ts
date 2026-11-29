@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import {
   decideDesktopChange, extractCopySources, hashContent, isPinned, recordedDesktopSha, repin,
   type DesktopImageEntry,
@@ -161,9 +163,58 @@ describe("Dockerfile.gate-desktop ships the OCR eval leg's tools (#1490)", () =>
     expect(desktopDockerfileCode).toMatch(/pip install --no-cache-dir --no-compile --require-hashes/);
   });
 
-  test("puts the venv's python3 and pytest on PATH ahead of apt's python3", () => {
-    expect(desktopDockerfileCode).toMatch(/ln -sf \/opt\/ocr-eval\/bin\/python \/usr\/local\/bin\/python3/);
-    expect(desktopDockerfileCode).toMatch(/ln -sf \/opt\/ocr-eval\/bin\/pytest \/usr\/local\/bin\/pytest/);
+  test("exposes a python3 and pytest that resolve INSIDE the venv, not the system python", () => {
+    // Issue #1499: a plain `ln -sf <venv>/bin/python /usr/local/bin/python3`
+    // does NOT keep sys.prefix in the venv. CPython resolves argv[0] through
+    // the symlink to the real interpreter and looks for pyvenv.cfg next to
+    // THAT, so `python3 -c 'import sys; print(sys.prefix)'` prints the system
+    // prefix (/usr or /usr/local) and `import PIL` misses the venv's site-
+    // packages: ModuleNotFoundError, the build failed here.
+    //
+    // Static text cannot prove this, so the test runs it: build a real venv in
+    // a temp dir, run the Dockerfile's OWN exposure commands against it with
+    // the two container paths substituted, then execute the exposed names.
+    // The venv is hand-built (symlink + pyvenv.cfg) rather than `python3 -m
+    // venv`, which needs python3-venv: the gate image ships python3 but not
+    // that package.
+    const tmp = mkdtempSync(join(tmpdir(), "gate-desktop-ocr-"));
+    try {
+      const venv = join(tmp, "ocr-eval");
+      const binDir = join(tmp, "usr-local-bin"); // stands in for /usr/local/bin
+      mkdirSync(join(venv, "bin"), { recursive: true });
+      mkdirSync(binDir, { recursive: true });
+
+      const realPython = realpathSync(execFileSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).trim());
+      symlinkSync(realPython, join(venv, "bin", "python"));
+      writeFileSync(
+        join(venv, "pyvenv.cfg"),
+        `home = ${dirname(realPython)}\ninclude-system-site-packages = false\n`,
+      );
+      // pip installs pytest as a script whose shebang points into the venv; a
+      // stub that reports its own sys.prefix is enough to prove exposure.
+      writeFileSync(join(venv, "bin", "pytest"), `#!${join(venv, "bin", "python")}\nimport sys\nprint(sys.prefix)\n`);
+      chmodSync(join(venv, "bin", "pytest"), 0o755);
+
+      // Every Dockerfile command that puts a name in /usr/local/bin, in order,
+      // with the container paths swapped for the temp dirs. Continuation
+      // backslashes are flattened first so each fragment is one shell command.
+      const exposure = desktopDockerfileCode
+        .replace(/\\\s*\n/g, " ")
+        .split(/\s*&&\s*/)
+        .filter((c) => c.includes("/usr/local/bin/python3") || c.includes("/usr/local/bin/pytest"))
+        .map((c) => c.replaceAll("/opt/ocr-eval", venv).replaceAll("/usr/local/bin", binDir));
+      expect(exposure.length).toBeGreaterThan(0);
+      for (const cmd of exposure) execFileSync("/bin/sh", ["-c", cmd]);
+
+      const prefix = (name: string) =>
+        execFileSync(join(binDir, name), ["-c", "import sys; print(sys.prefix)"], { encoding: "utf8" }).trim();
+      expect(prefix("python3")).toBe(venv);
+      // pytest's exposed name must land in the same venv.
+      const pytestPrefix = execFileSync(join(binDir, "pytest"), [], { encoding: "utf8" }).trim();
+      expect(pytestPrefix).toBe(venv);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   test("leaves no bytecode or pip cache churn", () => {

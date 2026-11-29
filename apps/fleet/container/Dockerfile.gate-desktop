@@ -56,6 +56,13 @@ RUN --mount=type=tmpfs,target=/tmp repro-seal begin \
 # PYTHONDONTWRITEBYTECODE and --no-compile leave no bytecode or cache churn.
 # The step proves every version at build time, so a wrong pin fails the image
 # build, not the downstream leg.
+#
+# The venv reaches PATH through /usr/local/bin WRAPPER SCRIPTS, not symlinks
+# (#1499). A symlink to <venv>/bin/python makes CPython resolve argv[0] to the
+# real interpreter and look for pyvenv.cfg beside THAT, so sys.prefix falls
+# back to the system python and `import PIL` misses the venv: the build failed
+# with ModuleNotFoundError. The wrapper execs the venv binary, so argv[0] is
+# the venv path and sys.prefix is the venv. The build proves sys.prefix too.
 ENV PYTHONDONTWRITEBYTECODE=1
 RUN --mount=type=tmpfs,target=/tmp repro-seal begin \
     && apt-get update && apt-get install -y --no-install-recommends \
@@ -74,12 +81,15 @@ RUN --mount=type=tmpfs,target=/tmp repro-seal begin \
       > /tmp/ocr-eval-requirements.txt \
     && /opt/ocr-eval/bin/pip install --no-cache-dir --no-compile --require-hashes -r /tmp/ocr-eval-requirements.txt \
     && find /opt/ocr-eval -name __pycache__ -type d -prune -exec rm -rf {} + \
-    && ln -sf /opt/ocr-eval/bin/python /usr/local/bin/python3 \
-    && ln -sf /opt/ocr-eval/bin/pytest /usr/local/bin/pytest \
+    && printf '#!/bin/sh\nexec /opt/ocr-eval/bin/python "$@"\n' > /usr/local/bin/python3 \
+    && printf '#!/bin/sh\nexec /opt/ocr-eval/bin/pytest "$@"\n' > /usr/local/bin/pytest \
+    && chmod 0755 /usr/local/bin/python3 /usr/local/bin/pytest \
     && tesseract --version \
     && tesseract --list-langs | grep -qx eng \
     && python3 --version \
+    && python3 -c 'import sys; assert sys.prefix == "/opt/ocr-eval", sys.prefix' \
     && python3 -c 'import PIL, numpy, pytest; assert (PIL.__version__, numpy.__version__, pytest.__version__) == ("10.4.0", "1.26.4", "7.4.4"), (PIL.__version__, numpy.__version__, pytest.__version__)' \
+    && pytest --version \
     && repro-seal end
 
 ENV RUSTUP_HOME=/usr/local/rustup \
