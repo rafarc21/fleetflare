@@ -294,6 +294,10 @@
       "ms": 2
     },
     {
+      "file": "test/bun/gate-desktop-dockerfile.test.ts",
+      "ms": 1
+    },
+    {
       "file": "test/bun/gate-do.test.ts",
       "ms": 0
     },
