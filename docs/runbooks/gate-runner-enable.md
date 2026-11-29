@@ -185,6 +185,12 @@ A `gate` block may name the image its legs run in:
   image for it.
 - `desktop` carries a Windows SDK and CRT. That licence keeps the built image in
   the operator's private registry only. Never push it to a public one.
+- `desktop` ships a Python OCR toolchain: tesseract plus a pinned CPython 3.12
+  venv at `/opt/ocr-eval` with Pillow 10.4.0, numpy 1.26.4 and pytest 7.4.4.
+  `python3` and `pytest` on PATH are thin `/usr/local/bin` wrappers that exec
+  the venv binaries, so `sys.prefix` is `/opt/ocr-eval` and the pins import.
+  Do not expose the venv with a symlink: CPython follows it to the real
+  interpreter, loses the venv, and `import PIL` fails (#1499).
 
 ## 6. Rollback
 
