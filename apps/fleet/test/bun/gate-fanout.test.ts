@@ -129,7 +129,7 @@ describe("planLegs with bun shards", () => {
   });
   it("bun shards count toward MAX_LEGS_PER_PR: vitest shards shrink to fit", () => {
     const bunShards = Array.from({ length: 6 }, (_, i) => [`test/bun/s${i}.test.ts`]);
-    const legs = planLegs({ ...BASE, legs: LEGS, bunShards, vitestShards: 30 });
+    const legs = planLegs({ ...BASE, legs: LEGS, bunShards, vitestShards: 50 });
     expect(legs.length).toBe(MAX_LEGS_PER_PR);
     expect(legs.filter((l) => l.leg.startsWith("vitest-")).length).toBe(MAX_LEGS_PER_PR - 1 - 2 - 6);
   });
@@ -169,8 +169,8 @@ describe("planLegs", () => {
     expect(legs.map((l) => l.leg)).toEqual(["merge-tree", "typecheck", "lint", "bun-1", "bun-2"]);
     expect(legs.some((l) => l.leg.startsWith("vitest-"))).toBe(false);
   });
-  it("vitest absent -> the cap admits 23 configured legs: merge-tree + 23 = 24", () => {
-    const many = Array.from({ length: 23 }, (_, i) => ({ name: `leg-${i}`, cmd: `echo ${i}` }));
+  it("vitest absent -> the cap admits 39 configured legs: merge-tree + 39 = 40 (#1504)", () => {
+    const many = Array.from({ length: MAX_LEGS_PER_PR - 1 }, (_, i) => ({ name: `leg-${i}`, cmd: `echo ${i}` }));
     const legs = planLegs({ ...BASE, legs: many, vitestCmd: undefined, bunShards: [] });
     expect(legs.length).toBe(MAX_LEGS_PER_PR);
   });
@@ -198,7 +198,7 @@ describe("planLegs", () => {
     }
   });
   it("total legs per PR never exceed MAX_LEGS_PER_PR, even when the shard count asks for more", () => {
-    const legs = planLegs({ ...BASE, legs: LEGS, vitestShards: 30 });
+    const legs = planLegs({ ...BASE, legs: LEGS, vitestShards: 50 });
     expect(legs.length).toBe(MAX_LEGS_PER_PR);
     expect(legs.filter((l) => l.leg.startsWith("vitest-")).length).toBe(MAX_LEGS_PER_PR - 1 - 2);
   });
@@ -206,6 +206,16 @@ describe("planLegs", () => {
     const legs = planLegs({ ...BASE, legs: [LEGS[0]], vitestShards: 8 });
     expect(legs.filter((l) => l.leg.startsWith("vitest-")).length).toBe(8);
     expect(legs.length).toBe(10);
+  });
+  it("#1504: a 24-shard ask with fixed legs plans all 24 vitest shards", () => {
+    const legs = planLegs({ ...BASE, legs: LEGS, vitestShards: 24 });
+    expect(legs.filter((l) => l.leg.startsWith("vitest-")).length).toBe(24);
+    expect(legs.length).toBe(1 + LEGS.length + 24);
+  });
+  it("#1504: the cap admits 40 legs total, never more", () => {
+    const legs = planLegs({ ...BASE, legs: LEGS, vitestShards: 50 });
+    expect(legs.length).toBe(MAX_LEGS_PER_PR);
+    expect(MAX_LEGS_PER_PR).toBe(40);
   });
   it("the default 8-shard fan-out renders --shard=i/8 on each vitest leg", () => {
     const vitest = planLegs({ ...BASE, legs: [], vitestShards: 8 }).filter((l) => l.leg.startsWith("vitest-"));

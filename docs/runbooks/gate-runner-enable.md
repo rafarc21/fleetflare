@@ -137,7 +137,7 @@ Config for a repo lives in that repo, not in the fleet. Three steps:
    from the repo root. Leg names match `^[a-z0-9][a-z0-9-]{0,39}$`, are unique,
    and cannot be `merge-tree`, `bun-N` or `vitest-N`. `vitestCmd` is optional:
    without it the repo gets no vitest legs. The total legs per PR, merge-tree
-   included, cap at 24.
+   included, cap at 40.
 
 2. Operator config: add the slug to `GATE_RUNNER_REPOS` in live `vars`
    (comma-separated, next to `rafarc21/fleetflare`), then redeploy. Only the
