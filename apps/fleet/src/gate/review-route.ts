@@ -30,9 +30,6 @@ export interface ReviewRunIndex {
 export interface ReviewBoard {
   createTask(repo: string, brief: { title: string; objective: string; outputFormat: string; boundaries: string; assignee: string; idempotencyKey: string }): Promise<number>;
   latestEnvelopeStatus(repo: string, task: number): Promise<string | undefined>;
-  /** #1469 FIX: close a review task whose reviewer never started. Best-effort:
-   *  the route logs a failure, never lets it mask the spawn error. */
-  closeOrphanTask(repo: string, task: number): Promise<void>;
 }
 
 /** The read-only reviewer launch, one call for all three #1469 FIX cases:
@@ -128,23 +125,19 @@ export async function runReviewStart(
   // #1469 FIX: a stopped or live reviewer row must not block the next review.
   // One reviewer row per repo: replace a dead one, reuse a live one.
   const action = reviewerAction(await reviewerRows(input.repo), reviewerId);
+  // The idempotencyKey is the same for the same (pr, head), so a retry of a
+  // failed launch REUSES the task createTask already filed (board.ts's
+  // findByKey), never filing a second one. The task deliberately stays open
+  // on a failed launch: a closed task would come back from that same lookup
+  // and hand the retry dead work, and the next review of a NEW head files a
+  // NEW task (different key) while the dead one is closed by the reviewer
+  // never reporting it.
   const task = await board.createTask(input.repo, {
     ...reviewBrief(input.repo, input.pr, input.axis, blocking),
     assignee: reviewerId,
     idempotencyKey: `review-${segment}-${input.pr}-${head.slice(0, 8)}`,
   });
-  let studioId: string;
-  try {
-    studioId = await spawn(input.repo, REVIEWER_ROLE, reviewLeadType(config.lead), task, action);
-  } catch (err) {
-    // The task was filed above; a launch that failed must not leave it open on
-    // the board as work no reviewer will ever do. Best-effort close, then the
-    // original error still propagates.
-    await board.closeOrphanTask(input.repo, task).catch((closeErr) => {
-      console.error(`review: orphan task #${task} close failed for ${input.repo}#${input.pr}`, closeErr);
-    });
-    throw err;
-  }
+  const studioId = await spawn(input.repo, REVIEWER_ROLE, reviewLeadType(config.lead), task, action);
   await index.record(input.repo, input.pr, { headSha: head, studioId, task });
   // Best-effort pending: the verdict post is the authoritative one. A failed
   // pending is logged, never a second reviewer (the index row already holds

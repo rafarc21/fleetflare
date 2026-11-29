@@ -18,7 +18,7 @@ import { TERMINAL_PATH } from "./terminal";
 import { PASTE_MIME_EXT, PASTE_MAX_BYTES } from "./paste";
 import {
   listStudios, getStudioRow, recordStudio, expireBurnWindow, claimStudioRow, claimStoppedRow, withAccountResolution,
-  deleteStudioRow,
+  claimDeadReviewerRow,
 } from "./registry";
 import { renderTerminalPage } from "./page";
 import { renderGridPage, scrubPreview, type GridCard } from "./grid";
@@ -502,9 +502,6 @@ function reviewBoard(env: Env): ReviewBoard {
       if (!shown.ok) return undefined;
       return findLatestResultEnvelope(shown.value.comments)?.payload.status;
     },
-    closeOrphanTask: async (repo, task) => {
-      await api.closeIssue(repo, task, "not_planned");
-    },
   };
 }
 
@@ -521,6 +518,48 @@ export function reviewDeps(
       .wakeStudioOnAssignment(prompt),
 ): ReviewRouteDeps {
   const spawnDepsFor = { ...spawnDeps(env, fetchFile, resolveBrief), ...over };
+  // #1469 FIX: a replaced reviewer is spawned with `freshSession: true` — each
+  // review starts a fresh claude session, never `--continue`ing the previous
+  // review's conversation. Only the replace path sets it; a first spawn has no
+  // prior session to skip anyway.
+  // #1469 FIX: a replaced reviewer is spawned with `freshSession: true` — each
+  // review starts a fresh claude session, never `--continue`ing the previous
+  // review's conversation. Only the replace path sets it; a first spawn has no
+  // prior session to skip anyway.
+  const spawnReviewer = async (
+    deps: SpawnDeps, repo: string, segment: string, leadType: "claude" | "glm", task: number,
+    opts: { freshSession?: boolean } = {},
+  ): Promise<Response> => {
+    const parent: SpawnParent = { id: OPERATOR_ID, role: OPERATOR_ID, repo: segment, repoSlug: repo };
+    return runSpawn(deps, parent, {
+      role: REVIEWER_ROLE, repo, leadType, task, ...(opts.freshSession === true ? { freshSession: true } : {}),
+    });
+  };
+  const idOf = async (res: Response): Promise<string> => {
+    if (res.status !== 200) throw new Error(`review spawn failed: ${res.status} ${(await res.text()).slice(0, 200)}`);
+    const status = (await res.json()) as { id?: string };
+    if (typeof status.id !== "string") throw new Error("review spawn answered without a studio id");
+    return status.id;
+  };
+  const reviewerIdFor = (segment: string) => `${segment}--${REVIEWER_ROLE}`;
+  const currentRows = async (segment: string) =>
+    (await listStudios(env)).filter((r) => r.id === reviewerIdFor(segment)).map((r) => ({ id: r.id, state: r.state }));
+  // A concurrent start won the row (a claim race or a replace race): deliver
+  // this review to it — by wake if it is live, or at bring-up if it is still
+  // provisioning (its filed task is delivered then). Never a second container.
+  const followWinner = async (
+    segment: string, repo: string, task: number,
+  ): Promise<string | null> => {
+    const retry = reviewerAction(await currentRows(segment), reviewerIdFor(segment));
+    if (retry.action === "reuse") {
+      const prompt = assignDigest({ number: task, title: `review ${repo}` });
+      const outcome = await wakeReviewer(retry.studioId, prompt);
+      if (!outcome.ok) throw new Error(`review reuse wake failed: ${outcome.error ?? "no reason given"}`);
+      return retry.studioId;
+    }
+    if (retry.action === "await-bringup") return retry.studioId;
+    return null;
+  };
   const spawn = async (
     repo: string, _role: string, leadType: "claude" | "glm", task: number, action: ReviewerAction,
   ): Promise<string> => {
@@ -545,36 +584,56 @@ export function reviewDeps(
     if (action.action === "replace") {
       // The dead reviewer's row must go before the same id can be spawned
       // again — runSpawn's exists check and its D1 claim both count a stopped
-      // row as taken.
-      await deleteStudioRow(env, action.studioId);
-    }
-    const parent: SpawnParent = { id: OPERATOR_ID, role: OPERATOR_ID, repo: segment, repoSlug: repo };
-    let res = await runSpawn(spawnDepsFor, parent, { role: REVIEWER_ROLE, repo, leadType, task });
-    if (res.status === 409) {
-      // Two reviews of two PRs can race: both read "no row", both spawn, the
-      // D1 claim settles it and the loser gets this 409. Re-read the rows —
-      // a live reviewer the winner just provisioned is reused by wake, so
-      // both reviews still start. Any other 409 is a real refusal.
-      const reviewerId = `${segment}--${REVIEWER_ROLE}`;
-      const retry = reviewerAction(
-        (await listStudios(env)).filter((r) => r.id === reviewerId).map((r) => ({ id: r.id, state: r.state })),
-        reviewerId,
-      );
-      if (retry.action === "reuse") {
-        const prompt = assignDigest({ number: task, title: `review ${repo}` });
-        const outcome = await wakeReviewer(retry.studioId, prompt);
-        if (!outcome.ok) throw new Error(`review reuse wake failed: ${outcome.error ?? "no reason given"}`);
-        return retry.studioId;
+      // row as taken. The delete is a CONDITIONAL claim (only while the row
+      // still reads stopped/degraded), so two concurrent starts cannot both
+      // delete. A refused spawn RESTORES the row — a capacity refusal must not
+      // lose the record of a container that may still be running.
+      const restore = await claimDeadReviewerRow(env, action.studioId);
+      let spawnRes: Response;
+      try {
+        spawnRes = await spawnReviewer(spawnDepsFor, repo, segment, leadType, task, { freshSession: true });
+      } catch (err) {
+        // A THROWN spawn (provision failed) is a refusal too: restore the row
+        // so the fleet keeps its record of the reviewer, then propagate.
+        if (restore !== null) {
+          await restore().catch((restoreErr) => {
+            console.error(`review: row restore failed for ${action.studioId}`, restoreErr);
+          });
+        }
+        throw err;
       }
-      // The winner is still provisioning: the filed task is delivered at its
-      // bring-up, so this review starts too — no wake.
-      if (retry.action === "await-bringup") return retry.studioId;
+      if (restore !== null && spawnRes.status !== 200 && spawnRes.status !== 409) {
+        // A non-409 refusal RESTORES the row — a capacity refusal must not
+        // lose the fleet's record of the reviewer. A 409 is a concurrent
+        // start winning, not a refusal (handled just below).
+        await restore().catch((restoreErr) => {
+          console.error(`review: row restore failed for ${action.studioId}`, restoreErr);
+        });
+      }
+      if (spawnRes.status === 409) {
+        // Either a concurrent start claimed the dead row first (restore is
+        // null — its claim beat this one), or this start's own spawn lost a
+        // claim race inside runSpawn. Either way another reviewer is coming:
+        // follow it, never a second container.
+        const followed = await followWinner(segment, repo, task);
+        if (followed !== null) return followed;
+        if (restore !== null) {
+          await restore().catch(() => {});
+        }
+        throw new Error(`review spawn failed: ${spawnRes.status} ${(await spawnRes.text()).slice(0, 200)}`);
+      }
+      return idOf(spawnRes);
+    }
+    const res = await spawnReviewer(spawnDepsFor, repo, segment, leadType, task);
+    if (res.status === 409) {
+      // Two reviews of two PRs raced: both read "no row", both spawned, the D1
+      // claim settled it and this one lost. Follow the winner; if even its row
+      // is gone (a lost response), the 409 stands.
+      const followed = await followWinner(segment, repo, task);
+      if (followed !== null) return followed;
       throw new Error(`review spawn failed: ${res.status} ${(await res.text()).slice(0, 200)}`);
     }
-    if (res.status !== 200) throw new Error(`review spawn failed: ${res.status} ${(await res.text()).slice(0, 200)}`);
-    const status = (await res.json()) as { id?: string };
-    if (typeof status.id !== "string") throw new Error("review spawn answered without a studio id");
-    return status.id;
+    return idOf(res);
   };
   return {
     port: reviewPort(env), board: reviewBoard(env), spawn, index: reviewRunIndex(env.DB),

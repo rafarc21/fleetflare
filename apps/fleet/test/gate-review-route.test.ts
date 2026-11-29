@@ -28,7 +28,6 @@ function board(envelopeStatus?: string): ReviewBoard {
   return {
     createTask: vi.fn(async () => 42),
     latestEnvelopeStatus: vi.fn(async () => envelopeStatus),
-    closeOrphanTask: vi.fn(async () => {}),
   };
 }
 

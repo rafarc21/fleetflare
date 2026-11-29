@@ -833,6 +833,12 @@ export async function runSpawn(deps: SpawnDeps, parent: SpawnParent, body: unkno
   // routes.ts's `projectCard` already follows: absent means 1 to every reader,
   // so an instance-1 spawn sends the byte-identical RPC payload it sent before
   // issue #269 existed.
+  //
+  // #1469 FIX: `freshSession` rides the same internal body, consumed by the
+  // review route's REPLACE path only — a replaced reviewer starts each review
+  // with a fresh session, never `--continue`'ing the previous review's
+  // conversation. Absent for every other caller, byte-identical payload.
+  const wantsFreshSession = (body as { freshSession?: unknown } | null)?.freshSession === true;
   let status: StudioStatus;
   try {
     status = await deps.provisionChild(claimed.full, {
@@ -852,6 +858,7 @@ export async function runSpawn(deps: SpawnDeps, parent: SpawnParent, body: unkno
       // `model` field of its own; that half is assigned separately, below,
       // only once this write has actually landed.
       ...(childLeadType === undefined ? {} : { leadType: childLeadType }),
+      ...(wantsFreshSession ? { freshSession: true } : {}),
     });
   } catch (err) {
     // A provision that threw may have left nothing but the placeholder: free

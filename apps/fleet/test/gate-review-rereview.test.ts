@@ -11,7 +11,6 @@ import { runReviewStart, type ReviewBoard, type ReviewPort, type ReviewRunIndex 
 import { reviewDeps } from "../src/studio/routes";
 import { listStudios, recordStudio } from "../src/studio/registry";
 import type { ReviewConfig } from "../src/gate/config";
-import type { StudioStatus } from "../src/studio/types";
 import { row } from "./helpers/studio-row";
 
 const REPO = "acme/example";
@@ -35,14 +34,14 @@ function port(): ReviewPort {
   };
 }
 
-/** The board: the filed review task number, plus the closed-orphan record. */
-function board(): ReviewBoard & { closed: number[] } {
-  const closed: number[] = [];
+/** The board: the filed review task numbers, in order. */
+function board(): ReviewBoard & { filed: number[] } {
+  const filed: number[] = [];
+  let n = 41;
   return {
-    createTask: vi.fn(async () => 42),
+    createTask: vi.fn(async () => { n += 1; filed.push(n); return n; }),
     latestEnvelopeStatus: vi.fn(async () => undefined),
-    closeOrphanTask: vi.fn(async (_repo: string, task: number) => { closed.push(task); }),
-    closed,
+    filed,
   };
 }
 
@@ -122,23 +121,52 @@ describe("runReviewStart — re-review (#1469 FIX)", () => {
     expect((await listStudios(env)).filter((s) => s.id.startsWith(REVIEWER)).length).toBe(1);
   });
 
-  it("a reuse wake that fails leaves no orphan review task", async () => {
+  it("a reuse wake that fails leaves the filed task open for the retry", async () => {
     await recordStudio(env, row({ id: REVIEWER, state: "running", repoSlug: REPO }));
     const d = deps({}, { ok: false, error: "no claude session in tmux studio:claude" });
     const b = board();
     await expect(runReviewStart(port(), b, d.deps.spawn, index(), d.deps.reviewerRows, { repo: REPO, pr: 4 }))
       .rejects.toThrow(/review reuse wake failed/);
-    expect(b.closed).toEqual([42]);
+    // Not closed: a closed task would come back dead from the idempotency
+    // lookup on the retry. The open task is the retry's reuse.
+    expect(b.filed).toEqual([42]);
   });
 
-  it("a failed spawn leaves no orphan review task", async () => {
+  it("a failed spawn leaves the filed task open for the retry (idempotency reuses it)", async () => {
     const d = deps({ provisionFails: true });
     const b = board();
     await expect(runReviewStart(port(), b, d.deps.spawn, index(), d.deps.reviewerRows, { repo: REPO, pr: 9 }))
       .rejects.toThrow(/review spawn failed|container would not start/);
-    // The task was filed before the spawn; the failed spawn must close it,
-    // never leave it open on the board as work nobody will do.
-    expect(b.closed).toEqual([42]);
+    expect(b.filed).toEqual([42]);
+  });
+
+  it("a refused replace RESTORES the stopped row (a capacity refusal loses no record)", async () => {
+    await recordStudio(env, row({ id: REVIEWER, state: "stopped", repoSlug: REPO }));
+    const d = deps({ provisionFails: true });
+    await expect(runReviewStart(port(), board(), d.deps.spawn, index(), d.deps.reviewerRows, { repo: REPO, pr: 19 }))
+      .rejects.toThrow(/review spawn failed|container would not start/);
+    // The stopped row is back: the refusal did not delete the fleet's only
+    // record of this reviewer.
+    const back = (await listStudios(env)).find((s) => s.id === REVIEWER);
+    expect(back?.state).toBe("stopped");
+  });
+
+  it("two starts racing on a STOPPED row: one replace, the loser reuses — one provision", async () => {
+    await recordStudio(env, row({ id: REVIEWER, state: "stopped", repoSlug: REPO }));
+    const d = deps();
+    // Both read "stopped" before either claims. The conditional claim must
+    // settle it: exactly one delete-and-respawn, the loser falls back to the
+    // winner's live row. Before the claim, both deleted and both spawned:
+    // two provisions, one DO.
+    const [a, b] = await Promise.all([
+      runReviewStart(port(), board(), d.deps.spawn, index(), d.deps.reviewerRows, { repo: REPO, pr: 31 }),
+      runReviewStart(port(), board(), d.deps.spawn, index(), d.deps.reviewerRows, { repo: REPO, pr: 32 }),
+    ]);
+    expect(a.kind).toBe("started");
+    expect(b.kind).toBe("started");
+    expect((await listStudios(env)).filter((s) => s.id.startsWith(REVIEWER)).length).toBe(1);
+    expect(d.provisioned).toEqual([REVIEWER]);
+    expect(d.woken.length).toBeLessThanOrEqual(1);
   });
 });
 
@@ -171,5 +199,25 @@ describe("runReviewStart — reviewer mid-bring-up (#1469 FIX)", () => {
     expect(d.provisioned).toEqual([]);
     expect(d.woken).toEqual([]);
     expect((await listStudios(env)).filter((s) => s.id.startsWith(REVIEWER)).length).toBe(1);
+  });
+});
+
+describe("runReviewStart — replaced reviewer starts fresh (#1469 FIX)", () => {
+  it("a replaced reviewer is provisioned with freshSession (never --continue the last review)", async () => {
+    await recordStudio(env, row({ id: REVIEWER, state: "stopped", repoSlug: REPO }));
+    const fresh: boolean[] = [];
+    const d = reviewDeps(env, async () => { throw new Error("no blueprint fetch in this test"); }, async () => ({ ok: true as const, value: "" }), {
+      fetchPolicy: async () => ({ org: { edges: { operator: ["reviewer"] }, gates: {} }, roles: ["reviewer"] }),
+      provisionChild: async (childId: string, cfg) => {
+        fresh.push(cfg.freshSession === true);
+        const status = row({ id: childId, state: "running", repoSlug: REPO });
+        await recordStudio(env, status);
+        return status;
+      },
+      notifyMaestro: async () => {},
+    }, async () => ({ ok: true as const }));
+    const r = await runReviewStart(port(), board(), d.spawn, index(), d.reviewerRows, { repo: REPO, pr: 51 });
+    expect(r.kind).toBe("started");
+    expect(fresh).toEqual([true]);
   });
 });
