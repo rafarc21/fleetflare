@@ -214,8 +214,8 @@ describe("planLegs", () => {
   });
   it("#1504: the cap admits 40 legs total, never more", () => {
     const legs = planLegs({ ...BASE, legs: LEGS, vitestShards: 50 });
-    expect(legs.length).toBe(MAX_LEGS_PER_PR);
-    expect(MAX_LEGS_PER_PR).toBe(40);
+    expect(legs.length).toBe(40);
+    expect(legs.filter((l) => l.leg.startsWith("vitest-")).length).toBe(40 - 1 - LEGS.length);
   });
   it("the default 8-shard fan-out renders --shard=i/8 on each vitest leg", () => {
     const vitest = planLegs({ ...BASE, legs: [], vitestShards: 8 }).filter((l) => l.leg.startsWith("vitest-"));
