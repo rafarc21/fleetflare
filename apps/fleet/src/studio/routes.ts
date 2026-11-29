@@ -696,7 +696,18 @@ export async function handleFleetSpawn(
     );
   }
   if ((body as { resume?: unknown } | null)?.resume === true) return runResume(deps, parent, body);
-  return runSpawn(deps, parent, body);
+  // #1469 FIX: `freshSession` is the review route's INTERNAL spawn field only.
+  // A machine caller must not set it on an ordinary spawn — drop it here so
+  // the HTTP surface stays exactly the pre-fix one.
+  return runSpawn(deps, parent, stripFreshSession(body));
+}
+
+/** Drop `freshSession` from an HTTP spawn body. The review route sets it on
+ *  its own internal runSpawn call, never through this surface. */
+function stripFreshSession(body: unknown): unknown {
+  if (typeof body !== "object" || body === null) return body;
+  const { freshSession: _dropped, ...rest } = body as Record<string, unknown>;
+  return rest;
 }
 
 /**
@@ -770,7 +781,9 @@ export async function handleStudio(
     const parent: SpawnParent = {
       id: OPERATOR_ID, role: OPERATOR_ID, repo: repo.segment, repoSlug: repo.slug,
     };
-    return runSpawn(deps, parent, body);
+    // #1469 FIX: strip the review route's internal-only `freshSession` field —
+    // an operator spawn must not set it (see /fleet/spawn's own strip).
+    return runSpawn(deps, parent, stripFreshSession(body));
   }
 
   /**
@@ -813,7 +826,7 @@ export async function handleStudio(
         notifyMaestro: async () => {},
       },
       parent,
-      body,
+      stripFreshSession(body),
     );
     if (res.status !== 200) return res;
 

@@ -1001,6 +1001,18 @@ describe("POST /studio/spawn (operator passthrough, Access side)", () => {
     expect((await handleStudio(operatorReq({ role: "release" }), testEnvWith(ns), fetchFile)).status).toBe(403);
   });
 
+  // #1469 FIX: `freshSession` is the review route's INTERNAL spawn field. An
+  // HTTP spawn carrying it must not reach ProvisionConfig — a studio spawned
+  // through this surface never skips the session adopt.
+  it("a body carrying freshSession is stripped at the HTTP boundary", async () => {
+    authorized();
+    const ns = fakeStudioNamespace();
+    const { fetchFile } = fakeBlueprintFetch();
+    const res = await handleStudio(operatorReq({ role: "cto", freshSession: true }), testEnvWith(ns), fetchFile);
+    expect(res.status).toBe(200);
+    expect(ns.provisioned[0]).not.toHaveProperty("freshSession");
+  });
+
   // T3 added the real `operator` edge (`["cto", "pilot", "scratch"]`) —
   // `release` is deliberately not on that list (it stays reachable only
   // through `cto`'s own pre-existing edge), so this still 403s, but now for
