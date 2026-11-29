@@ -46,6 +46,20 @@ RUN --mount=type=tmpfs,target=/tmp repro-seal begin \
       libclang-dev cmake ninja-build \
     && repro-seal end
 
+# Python + OCR for a downstream repo's desktop gate leg (#1490): it runs pytest
+# and a Python OCR leak-eval over a tools/ folder. python3-pil and python3-numpy
+# are that eval's image dependencies; tesseract-ocr-eng is the only trained
+# language it reads. The step proves each one at build time, so a missing
+# package fails the image instead of the downstream leg.
+RUN --mount=type=tmpfs,target=/tmp repro-seal begin \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      python3 python3-pil python3-numpy python3-pytest tesseract-ocr tesseract-ocr-eng \
+    && python3 --version \
+    && python3 -c 'import PIL, numpy, pytest' \
+    && tesseract --version \
+    && tesseract --list-langs | grep -qx eng \
+    && repro-seal end
+
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH \
