@@ -43,8 +43,9 @@ export const DEFAULT_GATE_IMAGE = "gate";
 
 /** Hard cap on legs per PR, merge-tree, gate block legs, bun and vitest shards
  *  included (#715 comment 6194310999). Each leg is a container, so this bounds
- *  cost per PR. */
-export const MAX_LEGS_PER_PR = 24;
+ *  cost per PR. Raised 24 -> 40 (#1504): a large suite's 24 vitest shards were
+ *  clamped to 16 and timed out; 40 leaves headroom for shards plus fixed legs. */
+export const MAX_LEGS_PER_PR = 40;
 
 /** A leg's name is its status-independent id: the result key, the log line and
  *  the verdict's "first failing leg". The reserved names below belong to the

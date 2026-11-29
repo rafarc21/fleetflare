@@ -210,25 +210,25 @@ describe("parseGateBlock: vitestCmd is optional", () => {
 
 describe("parseGateBlock: cap, 1 + legs + bun legs + vitest legs <= MAX_LEGS_PER_PR", () => {
   it("bun shards count only when the block has a bun lane", () => {
-    // 1 + 21 legs + 6 bun shards without a lane = 28 would breach, but no lane, so no bun legs.
+    // 1 + 21 legs + 6 bun shards without a lane = 28 stays under the cap, and no lane means no bun legs anyway.
     expect(parseGateBlock({ ...BLOCK, legs: names(21), bunShards: 6 })).not.toBeNull();
   });
-  it("absent vitestCmd: the largest legs list is merge-tree + 23 legs = 24", () => {
+  it("absent vitestCmd: the largest legs list is merge-tree + 39 legs = 40 (#1504)", () => {
     const { vitestCmd: _omit, ...noVitest } = BLOCK;
     expect(parseGateBlock({ ...noVitest, legs: names(MAX_LEGS_PER_PR - 1) })).not.toBeNull();
   });
-  it("absent vitestCmd: merge-tree + 24 legs = 25 is rejected", () => {
+  it("absent vitestCmd: merge-tree + 40 legs = 41 is rejected (#1504)", () => {
     const { vitestCmd: _omit, ...noVitest } = BLOCK;
     expect(parseGateBlock({ ...noVitest, legs: names(MAX_LEGS_PER_PR) })).toBeNull();
   });
   it("absent vitestCmd: bun shards with a lane still count against the cap", () => {
     const { vitestCmd: _omit, ...noVitest } = BLOCK;
-    expect(parseGateBlock({ ...noVitest, legs: names(22), bunShards: 1, bunLaneRoot: "apps/fleet" })).not.toBeNull();
-    expect(parseGateBlock({ ...noVitest, legs: names(23), bunShards: 1, bunLaneRoot: "apps/fleet" })).toBeNull();
+    expect(parseGateBlock({ ...noVitest, legs: names(38), bunShards: 1, bunLaneRoot: "apps/fleet" })).not.toBeNull();
+    expect(parseGateBlock({ ...noVitest, legs: names(39), bunShards: 1, bunLaneRoot: "apps/fleet" })).toBeNull();
   });
   it("present vitestCmd still needs one vitest shard of room", () => {
-    expect(parseGateBlock({ ...BLOCK, legs: names(23) })).toBeNull();
-    expect(parseGateBlock({ ...BLOCK, legs: names(22) })).not.toBeNull();
+    expect(parseGateBlock({ ...BLOCK, legs: names(39) })).toBeNull();
+    expect(parseGateBlock({ ...BLOCK, legs: names(38) })).not.toBeNull();
   });
 });
 
