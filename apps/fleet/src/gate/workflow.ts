@@ -15,8 +15,8 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
 import type { Env } from "../env";
 import {
-  compareFiles, comparePrecheckData, fetchRepoFile, getAuthenticatedAppSlug, getBranchSha, getDefaultBranch,
-  getPullRequest, issueState, listOpenPulls, listRepoTree,
+  compareFiles, comparePrecheckData, fetchHeadBlobText, fetchRepoFile, getAuthenticatedAppSlug, getBranchSha,
+  getDefaultBranch, getPullRequest, issueState, listOpenPulls, listRepoTree,
 } from "../github/api";
 import { mintRepoToken, repoTokenMinter } from "../github/auth";
 import { appJwt } from "../github/app";
@@ -27,7 +27,7 @@ import {
   type GateSecretsAllowlist,
 } from "./secrets-config";
 import { trustedForSecrets } from "./secrets-scope";
-import { capStatusDescription, closedCommitRefs, commitRefWarningSummary, mergePrecheckFailures, precheckBlobs, recheckFailures } from "./merge-precheck";
+import { capStatusDescription, closedCommitRefs, commitRefWarningSummary, mergePrecheckFailures, precheckBlobs, recheckFailures, scanUnscannableFiles } from "./merge-precheck";
 import { laneFilesFromTree, planBunShards } from "./bun-lane";
 import BUN_SHARD_TIMINGS from "./bun-shard-timings.json";
 import {
@@ -291,6 +291,15 @@ export class GateWorkflow extends WorkflowEntrypoint<Env, GateWorkflowParams> {
       // cannot leave it (board/leak.ts's own skip), so the fetch is pure waste.
       const patterns = resolved.private ? [] : opsRepo === null ? [] : parseDenylist(
         await fetchRepoFile(await mintRepoToken(this.env, opsRepo, { permissions: { contents: "read" } }), opsRepo, OPS_DENYLIST_PATH, "HEAD"));
+      // #1400: files GitHub's compare API sent no `patch` for (a 2000+ line
+      // diff, a multi-thousand-line generated snapshot) no longer fail the
+      // precheck outright — fetch each flagged file's WHOLE HEAD blob and scan
+      // it (not a diff against base: deliberately simpler, this is already the
+      // rare path). A confirmed-private repo skips the fetch entirely, same
+      // reason the leak scan itself skips it — leaks cannot leave it.
+      const blobScan = resolved.private
+        ? { blobs: [] as string[], failures: [] as string[] }
+        : await scanUnscannableFiles(compare.files, (filename) => fetchHeadBlobText(token, repo, filename, resolved.headSha));
       const commitMessages = compare.commits.map((c) => c.message);
       // #1430: a commit keyword naming only already-closed refs closes nothing.
       // #1434 r2: each ref is looked up under its OWN repo's token (memoized) —
@@ -306,10 +315,18 @@ export class GateWorkflow extends WorkflowEntrypoint<Env, GateWorkflowParams> {
       return {
         failures: mergePrecheckFailures({
           title: resolved.title, body: resolved.body, patterns,
-          blobs: precheckBlobs({ title: resolved.title, body: resolved.body, files: compare.files, commits: compare.commits }),
+          blobs: [
+            ...precheckBlobs({ title: resolved.title, body: resolved.body, files: compare.files, commits: compare.commits }),
+            ...blobScan.blobs,
+          ],
           private: resolved.private, truncated: compare.truncated,
           commitMessages, repo, closedRefs, closedRefsOverCap: overCap,
-          files: compare.files,
+          // #1400: every file unscannableFiles would flag here was already
+          // resolved one way or the other by scanUnscannableFiles above — the
+          // generic count-based check below becomes dead code in production,
+          // intentionally, replaced by the named per-file blobScanFailures.
+          files: [],
+          blobScanFailures: blobScan.failures,
         }),
         warningSummary: commitRefWarningSummary(warnings),
       };

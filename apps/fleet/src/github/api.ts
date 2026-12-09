@@ -199,6 +199,79 @@ export async function fetchRepoFile(
 }
 
 /**
+ * #1400: the gate precheck's leak scan over a file GitHub's compare API sent
+ * no `patch` for (a 2000+ line diff, or a multi-thousand-line generated
+ * snapshot — merge-precheck.ts's unscannableFiles). 1MB comfortably covers a
+ * 6500-line generated JSON snapshot (the production case, rafarc21/kaneo
+ * PR #17) while still bounding the Worker's CPU/memory for the regex leak
+ * scan that follows — deliberately larger than, and separate from,
+ * BLUEPRINT_FILE_MAX_BYTES above (a different file class, a different cap).
+ */
+export const UNSCANNABLE_BLOB_MAX_BYTES = 1_048_576; // 1MB
+
+/**
+ * Fetches one file's HEAD blob as text, for the gate precheck's #1400 blob
+ * scan — same Contents-API raw-media-type call, error-passthrough, and
+ * Content-Length-then-actual-bytes size cap as fetchRepoFile above, but
+ * against UNSCANNABLE_BLOB_MAX_BYTES (this function's own, larger cap).
+ * Deliberately NOT reused from fetchRepoFile: that function's cap and this
+ * one's serve different callers and must stay free to diverge.
+ *
+ * One further check fetchRepoFile does not need: the bytes are decoded with
+ * a STRICT UTF-8 decoder. A binary file (PNG, etc.) does not decode — that
+ * throw is caught and rethrown naming the file, so a binary blob fails
+ * closed as "binary" rather than being "scanned" as garbled text.
+ */
+export async function fetchHeadBlobText(
+  token: string, repo: string, path: string, ref: string,
+): Promise<string> {
+  // Deliberately NOT routed through ghRequest: its Content-Length guard must
+  // reject an oversized DECLARED response before the body is ever buffered,
+  // and ghRequest always reads the text first.
+  const res = await fetch(
+    `https://api.github.com/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`,
+    {
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: "application/vnd.github.raw+json",
+        "user-agent": USER_AGENT,
+      },
+    },
+  );
+  if (!res.ok) {
+    // Same "pass GitHub's own words through" rule as fetchRepoFile — "Not
+    // Found" (bad path/ref) and rate-limit messages are both already clear.
+    // The token never appears in this message.
+    throw new Error(`fetch ${path}@${ref} failed (${res.status}): ${(await res.text()).slice(0, 300)}`);
+  }
+
+  const declaredLength = res.headers.get("content-length");
+  if (declaredLength !== null) {
+    const declared = Number(declaredLength);
+    if (Number.isFinite(declared) && declared > UNSCANNABLE_BLOB_MAX_BYTES) {
+      throw new Error(
+        `fetch ${path}@${ref} failed: declared size ${declared} bytes exceeds the ` +
+        `${UNSCANNABLE_BLOB_MAX_BYTES}-byte unscannable-blob cap`,
+      );
+    }
+  }
+
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.length > UNSCANNABLE_BLOB_MAX_BYTES) {
+    throw new Error(
+      `fetch ${path}@${ref} failed: response is ${bytes.length} bytes, exceeds the ` +
+      `${UNSCANNABLE_BLOB_MAX_BYTES}-byte unscannable-blob cap`,
+    );
+  }
+
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error(`fetch ${path}@${ref} failed: not UTF-8 text (binary)`);
+  }
+}
+
+/**
  * Task 4 (P5a guardrails): creates ONE new file via the Contents API —
  * never updates. The teardown learning harvest (src/studio/do.ts) is the
  * only caller: one fact per file (spec section 9), always a fresh path
