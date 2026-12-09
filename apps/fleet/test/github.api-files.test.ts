@@ -4,7 +4,7 @@ import {
   mergePullRequest, fetchRepoFile, listInstallationRepos, createRepoFile,
   getDefaultBranch, commitFilesOnNewBranch, openPullRequest,
   BLUEPRINT_FILE_MAX_BYTES, INSTALLATION_REPOS_PAGE_SIZE, INSTALLATION_REPOS_MAX_PAGES,
-  upsertRepoFile,
+  upsertRepoFile, fetchHeadBlobText, UNSCANNABLE_BLOB_MAX_BYTES,
 } from "../src/github/api";
 import { doneRecordPutter } from "../src/studio/do";
 
@@ -192,6 +192,229 @@ describe("fetchRepoFile", () => {
       respond = () => new Response(exactBody, { status: 200 });
       const text = await fetchRepoFile("tok", "o/r", "fleet.json", "main");
       expect(text.length).toBe(BLUEPRINT_FILE_MAX_BYTES);
+    });
+  });
+});
+
+// #1400: the gate precheck's blob-fetch path for files GitHub's compare API
+// sent no `patch` for — same Contents-API-raw-media-type + size-cap shape as
+// fetchRepoFile, but against the larger UNSCANNABLE_BLOB_MAX_BYTES, plus a
+// strict UTF-8 decode (a binary blob must fail closed, not be "scanned" as
+// garbled text).
+describe("fetchHeadBlobText", () => {
+  it("GETs the Contents API with the raw media type, authenticated, and returns the body text as-is", async () => {
+    respond = () => new Response("plain text contents\n", { status: 200 });
+    const text = await fetchHeadBlobText("tok", "o/r", "big.json", "a".repeat(40));
+
+    expect(text).toBe("plain text contents\n");
+    expect(calls[0].url).toBe(`https://api.github.com/repos/o/r/contents/big.json?ref=${"a".repeat(40)}`);
+    expect(calls[0].headers.authorization).toBe("Bearer tok");
+    expect(calls[0].headers.accept).toBe("application/vnd.github.raw+json");
+    expect(calls[0].headers).toEqual({
+      authorization: "Bearer tok",
+      accept: "application/vnd.github.raw+json",
+      "user-agent": "fleetflare",
+    });
+  });
+
+  it("URL-encodes the ref", async () => {
+    respond = () => new Response("{}", { status: 200 });
+    await fetchHeadBlobText("tok", "o/r", "big.json", "feature/x y");
+    expect(calls[0].url).toContain("ref=feature%2Fx%20y");
+  });
+
+  it("surfaces GitHub's reason (e.g. Not Found for a bad path/ref) rather than swallowing it", async () => {
+    respond = () => new Response('{"message":"Not Found"}', { status: 404 });
+    await expect(fetchHeadBlobText("tok", "o/r", "missing.json", "main")).rejects.toThrow(/Not Found/);
+  });
+
+  it("never leaks the token into the thrown error message", async () => {
+    respond = () => new Response("unauthorized", { status: 401 });
+    try {
+      await fetchHeadBlobText("super-secret-token", "o/r", "big.json", "main");
+      expect.unreachable();
+    } catch (err) {
+      expect((err as Error).message).not.toContain("super-secret-token");
+    }
+  });
+
+  describe("size cap", () => {
+    it("rejects on an HONEST Content-Length that truthfully declares a size over the cap — before ever reading the body", async () => {
+      const declared = UNSCANNABLE_BLOB_MAX_BYTES + 1;
+      respond = () => new Response("this body is never even read", {
+        status: 200,
+        headers: { "content-length": String(declared) },
+      });
+      try {
+        await fetchHeadBlobText("tok", "o/r", "big.json", "main");
+        expect.unreachable();
+      } catch (err) {
+        const msg = (err as Error).message;
+        expect(msg).toContain("big.json");
+        expect(msg).toContain("main");
+        expect(msg).toContain(String(declared));
+        expect(msg).toContain(String(UNSCANNABLE_BLOB_MAX_BYTES));
+      }
+    });
+
+    it("rejects an oversized body even with a LYING (absent) Content-Length — the actual-byte-length check is not optional", async () => {
+      const bigBody = "x".repeat(UNSCANNABLE_BLOB_MAX_BYTES + 1000);
+      respond = () => new Response(bigBody, { status: 200 }); // no content-length header at all
+      try {
+        await fetchHeadBlobText("tok", "o/r", "big.json", "v1");
+        expect.unreachable();
+      } catch (err) {
+        const msg = (err as Error).message;
+        expect(msg).toContain("big.json");
+        expect(msg).toContain("v1");
+        expect(msg).toContain(String(bigBody.length));
+      }
+    });
+
+    it("rejects an oversized body when Content-Length LIES LOW (declares under the cap, actual content is over)", async () => {
+      const bigBody = "y".repeat(UNSCANNABLE_BLOB_MAX_BYTES + 1000);
+      respond = () => new Response(bigBody, { status: 200, headers: { "content-length": "10" } });
+      await expect(fetchHeadBlobText("tok", "o/r", "big.json", "main")).rejects.toThrow(/exceeds/);
+    });
+
+    it("accepts content comfortably under the cap, with an honest Content-Length present", async () => {
+      const smallBody = "plain text contents\n";
+      respond = () => new Response(smallBody, {
+        status: 200,
+        headers: { "content-length": String(smallBody.length) },
+      });
+      const text = await fetchHeadBlobText("tok", "o/r", "big.json", "main");
+      expect(text).toBe(smallBody);
+    });
+
+    it("accepts content exactly at the cap boundary", async () => {
+      const exactBody = "z".repeat(UNSCANNABLE_BLOB_MAX_BYTES);
+      respond = () => new Response(exactBody, { status: 200 });
+      const text = await fetchHeadBlobText("tok", "o/r", "big.json", "main");
+      expect(text.length).toBe(UNSCANNABLE_BLOB_MAX_BYTES);
+    });
+  });
+
+  it("rejects a binary (non-UTF-8) body, naming the file and that it's binary — never 'scanning' garbled text", async () => {
+    respond = () => new Response(new Uint8Array([0xff, 0xfe, 0x00, 0x01]).buffer, { status: 200 });
+    try {
+      await fetchHeadBlobText("tok", "o/r", "bin/blob.png", "main");
+      expect.unreachable();
+    } catch (err) {
+      const msg = (err as Error).message;
+      expect(msg).toContain("bin/blob.png");
+      expect(msg).toMatch(/not UTF-8 text|binary/);
+    }
+  });
+
+  // #1511 security review Finding 1: `path` is the PR author's own filename —
+  // a real git blob name, where `#`/`?` are legal bytes. Unencoded, `fetch()`'s
+  // own URL parser treats an embedded `#` as the start of a FRAGMENT (and a
+  // `?ref=` that follows it is swallowed into that same fragment), silently
+  // redirecting the actual HTTP request to a different file/ref than the one
+  // named — a leak scan over the WRONG file reports clean.
+  describe("path encoding and traversal (#1511 security review Finding 1)", () => {
+    it("percent-encodes a `#` in the filename, reaching the full, ref-qualified URL", async () => {
+      respond = () => new Response("clean contents\n", { status: 200 });
+      const text = await fetchHeadBlobText("tok", "o/r", "README.md#x.json", "a".repeat(40));
+      expect(text).toBe("clean contents\n");
+      expect(calls[0].url).toBe(`https://api.github.com/repos/o/r/contents/README.md%23x.json?ref=${"a".repeat(40)}`);
+    });
+
+    it("percent-encodes a `?` in the filename, never injecting an unintended query param", async () => {
+      respond = () => new Response("clean contents\n", { status: 200 });
+      const text = await fetchHeadBlobText("tok", "o/r", "weird?name.json", "main");
+      expect(text).toBe("clean contents\n");
+      expect(calls[0].url).toBe("https://api.github.com/repos/o/r/contents/weird%3Fname.json?ref=main");
+    });
+
+    it("rejects a `..` path segment before any fetch is attempted", async () => {
+      await expect(fetchHeadBlobText("tok", "o/r", "a/../b.json", "main")).rejects.toThrow(/invalid path/);
+      expect(calls).toHaveLength(0);
+    });
+
+    it("rejects a `.` path segment before any fetch is attempted", async () => {
+      await expect(fetchHeadBlobText("tok", "o/r", "a/./b.json", "main")).rejects.toThrow(/invalid path/);
+      expect(calls).toHaveLength(0);
+    });
+
+    it("rejects an empty path segment (a doubled slash) before any fetch is attempted", async () => {
+      await expect(fetchHeadBlobText("tok", "o/r", "a//b.json", "main")).rejects.toThrow(/invalid path/);
+      expect(calls).toHaveLength(0);
+    });
+  });
+
+  // #1511 security review Finding 1: GitHub's Contents API, when `path`
+  // resolves to a DIRECTORY, always answers a JSON array of entry objects —
+  // regardless of the Accept header sent. A fetch misrouted by the
+  // unescaped-fragment bug above would land on a directory rather than the
+  // intended file; this check catches that shape. #1513 review: requires
+  // type+path+sha+url on EVERY element (not just type+path on the first) —
+  // a legitimate generated JSON file (route manifest, permission list, i18n
+  // catalog) can plausibly be an array of objects carrying type+path alone,
+  // and that collision case must scan normally, never reject.
+  describe("directory-listing rejection (#1511/#1513 security review Finding 1)", () => {
+    it("rejects a directory-shaped JSON array response (full type+path+sha+url shape), naming the directory listing", async () => {
+      respond = () => Response.json([{ type: "dir", path: "x", name: "x", sha: "abc", url: "https://api.github.com/repos/o/r/contents/x" }]);
+      await expect(fetchHeadBlobText("tok", "o/r", "some/dir", "main")).rejects.toThrow(/directory listing/);
+    });
+
+    it("rejects a directory listing with MULTIPLE entries only when EVERY element carries the full shape", async () => {
+      respond = () => Response.json([
+        { type: "file", path: "a", sha: "aaa", url: "https://api.github.com/repos/o/r/contents/a" },
+        { type: "dir", path: "b", sha: "bbb", url: "https://api.github.com/repos/o/r/contents/b" },
+      ]);
+      await expect(fetchHeadBlobText("tok", "o/r", "some/dir", "main")).rejects.toThrow(/directory listing/);
+    });
+
+    // #1513 review: the exact collision this feature's own trigger case
+    // (a generated JSON snapshot) could plausibly produce — an array of
+    // objects carrying type+path but NOT sha+url. Must scan normally, not
+    // be rejected as a directory listing.
+    it("does NOT reject an array of objects shaped like {type, path} but missing sha/url — the real-file collision case", async () => {
+      const body = [
+        { type: "route", path: "/api/users" },
+        { type: "route", path: "/api/orders" },
+      ];
+      respond = () => Response.json(body);
+      const text = await fetchHeadBlobText("tok", "o/r", "routes.json", "main");
+      expect(text).toBe(JSON.stringify(body));
+    });
+
+    it("does NOT reject an EMPTY JSON array response — an empty array is ordinary file content, not flagged as a directory", async () => {
+      respond = () => Response.json([]);
+      const text = await fetchHeadBlobText("tok", "o/r", "some/empty-list.json", "main");
+      expect(text).toBe("[]");
+    });
+
+    it("does NOT reject an ordinary JSON object body as a directory listing", async () => {
+      const body = { hello: "world", items: [1, 2, 3] };
+      respond = () => Response.json(body);
+      const text = await fetchHeadBlobText("tok", "o/r", "big.json", "main");
+      expect(text).toBe(JSON.stringify(body));
+    });
+
+    it("does NOT reject an ordinary JSON array of plain values as a directory listing", async () => {
+      respond = () => Response.json([1, 2, 3]);
+      const text = await fetchHeadBlobText("tok", "o/r", "numbers.json", "main");
+      expect(text).toBe("[1,2,3]");
+    });
+  });
+
+  // #1511 security review Finding 2: a REGRESSION — ASCII-range UTF-16 text
+  // with no BOM decodes WITHOUT throwing under the existing strict-UTF-8
+  // decoder (every byte 0x00-0x7F is independently a valid single-byte UTF-8
+  // code point), into a string riddled with NUL characters the leak scan's
+  // contiguous-substring match never sees through.
+  describe("UTF-16/NUL rejection (#1511 security review Finding 2)", () => {
+    it("rejects ASCII-range UTF-16LE bytes with no BOM as binary — a NEW check, not the old strict-decode throw", async () => {
+      const bytes = new Uint8Array([0x73, 0x00, 0x65, 0x00, 0x63, 0x00, 0x72, 0x00, 0x65, 0x00, 0x74, 0x00]); // "secret" UTF-16LE
+      // Pin: the OLD decode path does NOT throw on these bytes — proves the
+      // fix below is a genuinely additional check, not a restatement of it.
+      expect(() => new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes)).not.toThrow();
+
+      respond = () => new Response(bytes.buffer, { status: 200 });
+      await expect(fetchHeadBlobText("tok", "o/r", "secret.txt", "main")).rejects.toThrow(/not UTF-8 text|binary/);
     });
   });
 });

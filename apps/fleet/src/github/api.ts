@@ -125,6 +125,130 @@ export async function mergePullRequest(
 export const BLUEPRINT_FILE_MAX_BYTES = 262_144; // 256KB
 
 /**
+ * The Contents-API raw-media-type fetch mechanism fetchRepoFile and
+ * fetchHeadBlobText both need: the GET call itself, GitHub's-own-words error
+ * passthrough on a non-ok response, and the two-stage Content-Length-then-
+ * actual-bytes size cap (see fetchRepoFile's own doc below for why both
+ * stages are checked). `maxBytes` and `capLabel` are the only things the two
+ * callers diverge on — their actual cap VALUES stay separate, exported
+ * constants (BLUEPRINT_FILE_MAX_BYTES above, UNSCANNABLE_BLOB_MAX_BYTES
+ * below), free to move independently; only this mechanism is shared.
+ *
+ * Deliberately NOT routed through ghRequest: its Content-Length guard must
+ * reject an oversized DECLARED response before the body is ever buffered,
+ * and ghRequest always reads the text first.
+ *
+ * Returns the raw bytes undecoded — each caller decodes however fits its own
+ * cap's reasoning (fetchRepoFile: a plain, non-fatal decode; fetchHeadBlobText:
+ * a strict UTF-8 decode that fails closed on a binary blob).
+ */
+/**
+ * #1511 security review Finding 1: `path` is a PR author's own filename for
+ * fetchHeadBlobText's caller — a real git blob name, where `#`/`?` are legal
+ * bytes. Left unencoded in the URL string, `fetch()`'s own URL parser treats
+ * an embedded `#` as the start of a FRAGMENT (and swallows a `?ref=` that
+ * follows it into that same fragment), silently redirecting the request to a
+ * different file/ref than the one named — a leak scan over the WRONG file
+ * then reports clean. Splitting on `/` first preserves the separators
+ * GitHub's own routing needs; encoding each segment handles every reserved
+ * character within one, and can never change a legitimate path (every
+ * existing caller's segments round-trip through encodeURIComponent
+ * unchanged). `.`/`..`/empty segments are rejected outright rather than
+ * trusted not to occur — git itself never commits a real `..` component, but
+ * this is defense in depth, not a path git is expected to produce.
+ */
+function encodeContentsPath(path: string, ref: string): string {
+  const segments = path.split("/");
+  if (segments.some((s) => s === "" || s === "." || s === "..")) {
+    throw new Error(`fetch ${path}@${ref} failed: invalid path`);
+  }
+  return segments.map(encodeURIComponent).join("/");
+}
+
+/** Concatenates streamed chunks into one Uint8Array, without an extra copy
+ *  for the (overwhelmingly common) single-chunk case. */
+function concatChunks(chunks: Uint8Array[], total: number): Uint8Array {
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
+
+async function fetchContentsBytesCapped(
+  token: string, repo: string, path: string, ref: string, maxBytes: number, capLabel: string,
+): Promise<Uint8Array> {
+  const res = await fetch(
+    `https://api.github.com/repos/${repo}/contents/${encodeContentsPath(path, ref)}?ref=${encodeURIComponent(ref)}`,
+    {
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: "application/vnd.github.raw+json",
+        "user-agent": USER_AGENT,
+      },
+    },
+  );
+  if (!res.ok) {
+    // Same "pass GitHub's own words through" rule as mergePullRequest —
+    // "Not Found" (bad path/ref) and rate-limit messages are both already
+    // clear. The token never appears in this message.
+    throw new Error(`fetch ${path}@${ref} failed (${res.status}): ${(await res.text()).slice(0, 300)}`);
+  }
+
+  const declaredLength = res.headers.get("content-length");
+  if (declaredLength !== null) {
+    const declared = Number(declaredLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error(
+        `fetch ${path}@${ref} failed: declared size ${declared} bytes exceeds the ` +
+        `${maxBytes}-byte ${capLabel} cap`,
+      );
+    }
+  }
+
+  // #1511 security review Finding 3: an absent (or lying-low) Content-Length
+  // must not let the WHOLE body buffer into memory before its size is ever
+  // checked. Read as a stream, tally a running total, and throw as soon as it
+  // crosses maxBytes — without reading any further chunk. `res.body` is only
+  // ever null in a synthetic/unusual Response; falling back to the old
+  // whole-buffer read there is strictly no worse than before this fix.
+  if (res.body === null) {
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.length > maxBytes) {
+      throw new Error(
+        `fetch ${path}@${ref} failed: response is ${bytes.length} bytes, exceeds the ` +
+        `${maxBytes}-byte ${capLabel} cap`,
+      );
+    }
+    return bytes;
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.length;
+    if (total > maxBytes) {
+      // #1513 review: cancel the reader before throwing — the whole point of
+      // streaming is to bound resource consumption on an oversized body, and
+      // leaving it uncancelled on the abort path undermines that.
+      await reader.cancel();
+      throw new Error(
+        `fetch ${path}@${ref} failed: response is ${total} bytes, exceeds the ` +
+        `${maxBytes}-byte ${capLabel} cap`,
+      );
+    }
+  }
+  return concatChunks(chunks, total);
+}
+
+/**
  * Fetches one file's raw text from a repo at a ref (branch, tag, or sha),
  * authenticated with a short-lived installation token the caller mints —
  * this module never mints its own, same convention mergePullRequest above
@@ -155,47 +279,97 @@ export const BLUEPRINT_FILE_MAX_BYTES = 262_144; // 256KB
 export async function fetchRepoFile(
   token: string, repo: string, path: string, ref: string,
 ): Promise<string> {
-  // Deliberately NOT routed through ghRequest: its Content-Length guard must
-  // reject an oversized DECLARED response before the body is ever buffered,
-  // and ghRequest always reads the text first.
-  const res = await fetch(
-    `https://api.github.com/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`,
-    {
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/vnd.github.raw+json",
-        "user-agent": USER_AGENT,
-      },
-    },
-  );
-  if (!res.ok) {
-    // Same "pass GitHub's own words through" rule as mergePullRequest —
-    // "Not Found" (bad path/ref) and rate-limit messages are both already
-    // clear. The token never appears in this message.
-    throw new Error(`fetch ${path}@${ref} failed (${res.status}): ${(await res.text()).slice(0, 300)}`);
-  }
+  const bytes = await fetchContentsBytesCapped(token, repo, path, ref, BLUEPRINT_FILE_MAX_BYTES, "blueprint file");
+  // Plain (non-fatal) decode: fetchRepoFile's callers (blueprint/role/org
+  // files) have always tolerated whatever res.text() would have produced —
+  // no strict UTF-8 requirement here, unlike fetchHeadBlobText below.
+  return new TextDecoder().decode(bytes);
+}
 
-  const declaredLength = res.headers.get("content-length");
-  if (declaredLength !== null) {
-    const declared = Number(declaredLength);
-    if (Number.isFinite(declared) && declared > BLUEPRINT_FILE_MAX_BYTES) {
-      throw new Error(
-        `fetch ${path}@${ref} failed: declared size ${declared} bytes exceeds the ` +
-        `${BLUEPRINT_FILE_MAX_BYTES}-byte blueprint file cap`,
-      );
-    }
-  }
+/**
+ * #1400: the gate precheck's leak scan over a file GitHub's compare API sent
+ * no `patch` for (a 2000+ line diff, or a multi-thousand-line generated
+ * snapshot — merge-precheck.ts's unscannableFiles). 1MB comfortably covers a
+ * 6500-line generated JSON snapshot (the production case, rafarc21/kaneo
+ * PR #17) while still bounding the Worker's CPU/memory for the regex leak
+ * scan that follows — deliberately larger than, and separate from,
+ * BLUEPRINT_FILE_MAX_BYTES above (a different file class, a different cap).
+ */
+export const UNSCANNABLE_BLOB_MAX_BYTES = 1_048_576; // 1MB
 
-  const text = await res.text();
-  const actualBytes = new TextEncoder().encode(text).length;
-  if (actualBytes > BLUEPRINT_FILE_MAX_BYTES) {
-    throw new Error(
-      `fetch ${path}@${ref} failed: response is ${actualBytes} bytes, exceeds the ` +
-      `${BLUEPRINT_FILE_MAX_BYTES}-byte blueprint file cap`,
-    );
+/**
+ * Fetches one file's HEAD blob as text, for the gate precheck's #1400 blob
+ * scan — same Contents-API raw-media-type call, error-passthrough, and
+ * Content-Length-then-actual-bytes size cap as fetchRepoFile above (shared
+ * via fetchContentsBytesCapped), but against UNSCANNABLE_BLOB_MAX_BYTES
+ * (this function's own, larger cap). The cap VALUE is deliberately not
+ * shared with fetchRepoFile's: that function's cap and this one's serve
+ * different callers and must stay free to diverge; only the fetch mechanism
+ * underneath is reused.
+ *
+ * One further check fetchRepoFile does not need: the bytes are decoded with
+ * a STRICT UTF-8 decoder. A binary file (PNG, etc.) does not decode — that
+ * throw is caught and rethrown naming the file, so a binary blob fails
+ * closed as "binary" rather than being "scanned" as garbled text.
+ */
+export async function fetchHeadBlobText(
+  token: string, repo: string, path: string, ref: string,
+): Promise<string> {
+  const bytes = await fetchContentsBytesCapped(token, repo, path, ref, UNSCANNABLE_BLOB_MAX_BYTES, "unscannable-blob");
+  // #1511 security review Finding 2 (regression): ASCII-range UTF-16 text
+  // with no BOM decodes WITHOUT throwing under the strict UTF-8 decoder below
+  // — every byte 0x00-0x7F is independently a valid single-byte UTF-8 code
+  // point — producing a string with a literal NUL between every original
+  // character, which the leak scan's contiguous-substring match never sees
+  // through. A literal NUL byte is the same binary heuristic `git` itself
+  // uses; real UTF-8 text essentially never contains one. Checked before the
+  // decode (not only relying on its throw), which still catches genuinely
+  // invalid UTF-8 byte sequences this check would not.
+  if (bytes.includes(0)) {
+    throw new Error(`fetch ${path}@${ref} failed: not UTF-8 text (binary)`);
   }
-
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+  } catch {
+    throw new Error(`fetch ${path}@${ref} failed: not UTF-8 text (binary)`);
+  }
+  // #1511 security review Finding 1: GitHub's Contents API, when `path`
+  // resolves to a DIRECTORY, ignores the raw accept header and always answers
+  // a JSON array of entry objects — regardless of what media type was
+  // requested. #1513 review: `type`+`path` alone is too loose — a legitimate
+  // generated JSON file (route manifests, permission lists, i18n catalogs —
+  // exactly the #1400 trigger file class) can plausibly be an array of
+  // objects that happen to carry both. Every real directory-entry object also
+  // carries `sha` and `url` (both strings); requiring type+path+sha+url
+  // together, on EVERY element (not just the first), is impractical for
+  // organic file content to coincidentally replicate. An EMPTY array is not
+  // flagged at all: a diffed compare-API filename always points at a real
+  // blob (a directory is never one), so an empty listing should not arise
+  // from a correctly-encoded path in practice, and an empty array is far more
+  // likely to be a legitimate empty-array file. Any other JSON shape, or a
+  // parse failure, is an ordinary file, not an error here.
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (Array.isArray(parsed) && parsed.length > 0 && parsed.every(isDirectoryEntry)) {
+    throw new Error(`fetch ${path}@${ref} failed: resolved to a directory listing, not a file`);
+  }
   return text;
+}
+
+/** One element of GitHub's Contents-API directory-listing shape: a plain
+ *  object carrying string `type`, `path`, `sha` and `url` fields. See
+ *  fetchHeadBlobText's own doc above for why this heuristic requires all
+ *  four, on every element, rather than just the first's `type`+`path`. */
+function isDirectoryEntry(x: unknown): boolean {
+  if (x === null || typeof x !== "object") return false;
+  const e = x as { type?: unknown; path?: unknown; sha?: unknown; url?: unknown };
+  return typeof e.type === "string" && typeof e.path === "string"
+    && typeof e.sha === "string" && typeof e.url === "string";
 }
 
 /**

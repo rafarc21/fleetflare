@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { env, introspectWorkflowInstance } from "cloudflare:test";
 import type { Env } from "../src/env";
 import { planFingerprint, planUnionLegs, type PlanInput } from "../src/gate/fanout";
-import { CLOSING_KEYWORD_COMMIT_FAILURE, CLOSING_KEYWORD_FAILURE } from "../src/gate/merge-precheck";
+import { CLOSING_KEYWORD_COMMIT_FAILURE, CLOSING_KEYWORD_FAILURE, UNSCANNABLE_FILE_FAILURE } from "../src/gate/merge-precheck";
 import { GATE_STATUS_CONTEXT } from "../src/gate/status-post";
 
 const REPO = "acme/example";
@@ -147,6 +147,21 @@ let headSameRepo = false;
 // parses to an empty allowlist; the #1388 test sets the full shape (array form
 // + head:true + trustOwnApp + two repos).
 let gateSecretsRaw = "{}";
+// #1400: a compare file GitHub sent no `patch` for (big.json) — only added to
+// the compare's files list when a test opts in, so every pre-existing test's
+// compare stays exactly its original one file.
+let includeBigJsonFile = false;
+// #1400: the HEAD blob fetchHeadBlobText reads for big.json — clean text by
+// default, flipped to a leaky one in the leak-hit test.
+let bigJsonBlobResponse: () => Response = () => new Response("plain generated contents\n", { status: 200 });
+// #1400: base.repo.private, served on the getPullRequest GET. false for
+// every pre-existing test; a private-repo test flips it to prove the
+// blob-fetch path (and the leak scan it feeds) never fires for one.
+let repoPrivate = false;
+// #1511 security review Finding 1: a patchless compare file whose name
+// carries a raw `#` — only added when a test opts in, so every pre-existing
+// test's compare stays exactly as before.
+let includeMaliciousFilenameFile = false;
 
 function json(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -168,7 +183,7 @@ function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Respon
     pullsCalls++;
     return Promise.resolve(json({
       number: PR, merged: false, merge_commit_sha: null, state: "open",
-      base: { ref: "main", repo: { full_name: REPO, private: false } },
+      base: { ref: "main", repo: { full_name: REPO, private: repoPrivate } },
       // #1388: head.repo is what getPullRequest's sameRepo derives from -- set
       // only when a test opts in (headSameRepo), so the gate-secrets-allowlist
       // step runs for real. A missing head.repo (every pre-existing test) keeps
@@ -228,7 +243,15 @@ function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Respon
     return Promise.resolve(json({
       ahead_by: 1,
       merge_base_commit: { sha: MERGE_BASE },
-      files: [{ filename: "docs/readme.md", status: "modified", patch: "@@ -1 +1 @@\n+updated", changes: 1 }],
+      files: [
+        { filename: "docs/readme.md", status: "modified", patch: "@@ -1 +1 @@\n+updated", changes: 1 },
+        // #1400: a patchless file (GitHub omitted `patch`), only present when a
+        // test opts in.
+        ...(includeBigJsonFile ? [{ filename: "big.json", status: "modified", changes: 500 }] : []),
+        // #1511: a patchless file whose own filename carries a raw `#`, only
+        // present when a test opts in.
+        ...(includeMaliciousFilenameFile ? [{ filename: "README.md#x.json", status: "modified", changes: 500 }] : []),
+      ],
       commits: [{
         commit: {
           author: { name: "Acme Dev", email: "dev@example.com" },
@@ -237,6 +260,28 @@ function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Respon
         },
       }],
     }));
+  }
+  if (method === "GET" && new RegExp(`/contents/big\\.json\\?ref=${HEAD}$`).test(url)) {
+    // #1400: fetchHeadBlobText's HEAD-blob read for the one patchless file in
+    // the compare, served back raw (same shape fetchRepoFile's raw media type
+    // gets).
+    return Promise.resolve(bigJsonBlobResponse());
+  }
+  if (method === "GET" && includeMaliciousFilenameFile) {
+    // #1511 security review Finding 1: mirrors what a REAL fetch() does with
+    // an unescaped `#`/`?` embedded in a URL — everything from `#` onward
+    // (including a `?ref=` that follows it) becomes the FRAGMENT and never
+    // reaches pathname/search. The OLD (buggy, unencoded) code built this
+    // exact request string, so a real fetch() resolving it would have landed
+    // HERE — the wrong file, no ref, serving clean content. The FIXED code
+    // percent-encodes the `#`, landing on the second branch below instead.
+    const parsed = new URL(url);
+    if (parsed.pathname === `/repos/${REPO}/contents/README.md` && parsed.search === "") {
+      return Promise.resolve(new Response("clean readme, wrong file entirely\n", { status: 200 }));
+    }
+    if (parsed.pathname === `/repos/${REPO}/contents/README.md%23x.json` && parsed.search === `?ref=${HEAD}`) {
+      return Promise.resolve(new Response("leaked acmeclient secret\n", { status: 200 }));
+    }
   }
   if (method === "GET" && /\/contents\/fleet\.json\?ref=/.test(url)) {
     // Every fleet.json read (the fleet repo's at HEAD, and the PR repo's at
@@ -292,6 +337,10 @@ beforeEach(() => {
   statusPostFailOn = new Set();
   headSameRepo = false;
   gateSecretsRaw = "{}";
+  includeBigJsonFile = false;
+  bigJsonBlobResponse = () => new Response("plain generated contents\n", { status: 200 });
+  repoPrivate = false;
+  includeMaliciousFilenameFile = false;
   realFetch = globalThis.fetch;
   globalThis.fetch = mockFetch as unknown as typeof globalThis.fetch;
 });
@@ -1119,6 +1168,165 @@ describe("GateWorkflow.run() precheck via the Workflows engine (#1191)", () => {
 
       const out = await instance.getOutput() as { state: string };
       expect(out.state).toBe("success");
+    } finally {
+      await instance.dispose();
+    }
+  }, 60_000);
+
+  // #1400: a file GitHub's compare API sent no `patch` for (big.json) no
+  // longer fails the precheck outright — its HEAD blob is fetched and
+  // scanned. A clean blob reaches the skip-path success, same as if the file
+  // were never flagged at all.
+  it("#1400: a patchless file's clean HEAD blob is scanned instead of failing closed", async () => {
+    const e = workflowEnv();
+    e.GITHUB_TOKEN = "github_pat_TESTONLY_not_real";
+    e.GITHUB_REPO_AUTH = "";
+    e.FLEET_OPS_REPO = "acme/ops";
+    commitMessage = "clean";
+    titleFlipsOnRecheck = false;
+    includeBigJsonFile = true;
+    bigJsonBlobResponse = () => new Response("plain generated contents\n", { status: 200 });
+
+    const instance = await introspectWorkflowInstance(e.GATE_WORKFLOW, "gate-precheck-blob-scan-clean");
+    try {
+      await instance.modify(async (m) => { await m.disableSleeps(); });
+      await e.GATE_WORKFLOW.create({ id: "gate-precheck-blob-scan-clean", params: { repo: REPO, pr: PR } });
+      await instance.waitForStatus("complete");
+
+      const out = await instance.getOutput() as { state: string; description?: string };
+      expect(out).toMatchObject({ state: "success", description: "no gated paths changed" });
+      expect(out.description).not.toContain("no diff to scan");
+
+      expect(recorded.some((r) =>
+        r.method === "GET" && new RegExp(`/contents/big\\.json\\?ref=${HEAD}$`).test(r.url))).toBe(true);
+    } finally {
+      await instance.dispose();
+    }
+  }, 60_000);
+
+  // #1400: a patchless file's HEAD blob containing an ops-denylist term fails
+  // the precheck with a leak-hit description, never the generic "no diff to
+  // scan" — that generic message is still live in production (#1191/#1400:
+  // it covers a file still unresolved after a failed blob-fetch attempt),
+  // it just is not what a SUCCESSFULLY fetched, leaky blob triggers here.
+  it("#1400: a patchless file's leaky HEAD blob fails with a leak-hit description, not 'no diff to scan'", async () => {
+    const e = workflowEnv();
+    e.GITHUB_TOKEN = "github_pat_TESTONLY_not_real";
+    e.GITHUB_REPO_AUTH = "";
+    e.FLEET_OPS_REPO = "acme/ops";
+    commitMessage = "clean";
+    titleFlipsOnRecheck = false;
+    includeBigJsonFile = true;
+    bigJsonBlobResponse = () => new Response("leaked acmeclient secret\n", { status: 200 });
+
+    const instance = await introspectWorkflowInstance(e.GATE_WORKFLOW, "gate-precheck-blob-scan-leak");
+    try {
+      await instance.modify(async (m) => { await m.disableSleeps(); });
+      await e.GATE_WORKFLOW.create({ id: "gate-precheck-blob-scan-leak", params: { repo: REPO, pr: PR } });
+      await instance.waitForStatus("complete");
+
+      const out = await instance.getOutput() as { state: string; description?: string };
+      expect(out.state).toBe("failure");
+      expect(out.description).not.toContain("no diff to scan");
+      expect(out.description).toContain("#1");
+
+      const post = recorded.find((r) => r.method === "POST" && /\/statuses\//.test(r.url));
+      expect(post).toBeDefined();
+      expect((post!.body as { description?: string }).description).not.toContain("no diff to scan");
+    } finally {
+      await instance.dispose();
+    }
+  }, 60_000);
+
+  // #1400/#1191: a blob-fetch failure (here, a 404 on the Contents API GET)
+  // leaves the file in scanUnscannableFiles' `unresolved`, which workflow.ts
+  // routes back through mergePrecheckFailures' existing count-only
+  // unscannableFiles check — the run still goes red end to end, naming the
+  // count, never the filename (#1191's own leak guard).
+  it("#1400: a blob-fetch failure (404) still fails closed through the count-only path", async () => {
+    const e = workflowEnv();
+    e.GITHUB_TOKEN = "github_pat_TESTONLY_not_real";
+    e.GITHUB_REPO_AUTH = "";
+    e.FLEET_OPS_REPO = "acme/ops";
+    commitMessage = "clean";
+    titleFlipsOnRecheck = false;
+    includeBigJsonFile = true;
+    bigJsonBlobResponse = () => new Response('{"message":"Not Found"}', { status: 404 });
+
+    const instance = await introspectWorkflowInstance(e.GATE_WORKFLOW, "gate-precheck-blob-scan-404");
+    try {
+      await instance.modify(async (m) => { await m.disableSleeps(); });
+      await e.GATE_WORKFLOW.create({ id: "gate-precheck-blob-scan-404", params: { repo: REPO, pr: PR } });
+      await instance.waitForStatus("complete");
+
+      const out = await instance.getOutput() as { state: string; description?: string };
+      expect(out.state).toBe("failure");
+      expect(out.description).toContain(UNSCANNABLE_FILE_FAILURE);
+      expect(out.description).toContain("1 file(s)");
+      expect(out.description).not.toContain("big.json");
+
+      const post = recorded.find((r) => r.method === "POST" && /\/statuses\//.test(r.url));
+      expect(post).toBeDefined();
+      expect((post!.body as { description?: string }).description).toContain(UNSCANNABLE_FILE_FAILURE);
+    } finally {
+      await instance.dispose();
+    }
+  }, 60_000);
+
+  // #1400: a confirmed-private repo must never fetch an unscannable file's
+  // HEAD blob at all — leaks cannot leave a private repo (the same reason
+  // the leak scan itself already skips it), so the network call is pure
+  // waste at best and a needless credential use at worst.
+  it("#1400: a confirmed-private repo never fetches the unscannable file's blob", async () => {
+    const e = workflowEnv();
+    e.GITHUB_TOKEN = "github_pat_TESTONLY_not_real";
+    e.GITHUB_REPO_AUTH = "";
+    e.FLEET_OPS_REPO = "acme/ops";
+    commitMessage = "clean";
+    titleFlipsOnRecheck = false;
+    includeBigJsonFile = true;
+    repoPrivate = true;
+
+    const instance = await introspectWorkflowInstance(e.GATE_WORKFLOW, "gate-precheck-blob-scan-private");
+    try {
+      await instance.modify(async (m) => { await m.disableSleeps(); });
+      await e.GATE_WORKFLOW.create({ id: "gate-precheck-blob-scan-private", params: { repo: REPO, pr: PR } });
+      await instance.waitForStatus("complete");
+
+      const out = await instance.getOutput() as { state: string; description?: string };
+      expect(out).toMatchObject({ state: "success", description: "no gated paths changed" });
+      expect(recorded.some((r) =>
+        r.method === "GET" && new RegExp(`/contents/big\\.json\\?ref=${HEAD}$`).test(r.url))).toBe(false);
+    } finally {
+      await instance.dispose();
+    }
+  }, 60_000);
+
+  // #1511 security review Finding 1: a PR-author-controlled filename carrying
+  // a raw `#` must not escape into fetch()'s own URL fragment — if the bug
+  // were still live, the request would land on the "wrong file, no ref"
+  // mock branch above (clean content, false GREEN). The fix must reach the
+  // correctly percent-encoded, ref-qualified URL, whose content leaks, and
+  // the run must go RED for it.
+  it("#1511: a filename containing a raw `#` reaches the correctly-encoded, ref-qualified URL, not a fetch-fragment-truncated one", async () => {
+    const e = workflowEnv();
+    e.GITHUB_TOKEN = "github_pat_TESTONLY_not_real";
+    e.GITHUB_REPO_AUTH = "";
+    e.FLEET_OPS_REPO = "acme/ops";
+    commitMessage = "clean";
+    titleFlipsOnRecheck = false;
+    includeMaliciousFilenameFile = true;
+
+    const instance = await introspectWorkflowInstance(e.GATE_WORKFLOW, "gate-precheck-blob-scan-hash-filename");
+    try {
+      await instance.modify(async (m) => { await m.disableSleeps(); });
+      await e.GATE_WORKFLOW.create({ id: "gate-precheck-blob-scan-hash-filename", params: { repo: REPO, pr: PR } });
+      await instance.waitForStatus("complete");
+
+      const out = await instance.getOutput() as { state: string; description?: string };
+      expect(out.state).toBe("failure");
+      expect(out.description).toContain("#1");
+      expect(out.description).not.toContain("no diff to scan");
     } finally {
       await instance.dispose();
     }

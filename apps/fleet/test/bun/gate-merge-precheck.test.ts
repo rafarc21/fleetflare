@@ -5,7 +5,7 @@ import { describe, expect, it } from "bun:test";
 import {
   CLOSING_KEYWORD_RE, closingKeywordFailure, leakFailure, mergePrecheckFailures,
   COMPARE_TRUNCATED_FAILURE, truncationFailure, addedLines, unscannableFiles, precheckBlobs, recheckFailures,
-  capStatusDescription, UNSCANNABLE_FILE_FAILURE,
+  capStatusDescription, UNSCANNABLE_FILE_FAILURE, scanUnscannableFiles, UNSCANNABLE_TOTAL_BYTES_CAP,
 } from "../../src/gate/merge-precheck";
 
 const CLOSING = "closing keyword in PR title or body";
@@ -192,6 +192,33 @@ describe("mergePrecheckFailures: a private repo skips the leak scan", () => {
     });
     expect(failures).toEqual([COMPARE_TRUNCATED_FAILURE, expect.stringContaining("#1")]);
   });
+
+  // #1400/#1191: a file still unresolved after scanUnscannableFiles' own
+  // fetch attempt flows back through the EXISTING count-only unscannableFiles
+  // check via `files` — never a per-filename message (a filename can carry a
+  // denylisted term, #1191's own rule).
+  it("a file still unresolved after the blob-fetch attempt lands as the generic count-only failure (non-private)", () => {
+    const failures = mergePrecheckFailures({
+      title: "plain title",
+      body: "",
+      patterns: ["acmeclient"],
+      blobs: [],
+      files: [{ filename: "big.json", status: "modified", changes: 500 }],
+    });
+    expect(failures).toEqual([`${UNSCANNABLE_FILE_FAILURE}1 file(s)`]);
+  });
+
+  it("private:true drops the unresolved-file count check, same as it drops the leak scan", () => {
+    const failures = mergePrecheckFailures({
+      title: "plain title",
+      body: "",
+      patterns: ["acmeclient"],
+      blobs: [],
+      private: true,
+      files: [{ filename: "big.json", status: "modified", changes: 500 }],
+    });
+    expect(failures).toEqual([]);
+  });
 });
 
 // #1176: commit messages are scanned for both a closing keyword (a squash body
@@ -301,6 +328,102 @@ describe("unscannableFiles", () => {
 
   it("flags a plain modified patchless file with no changes count (GitHub omitted it)", () => {
     expect(unscannableFiles([{ filename: "bin/blob.png", status: "modified" }])).toEqual(["bin/blob.png"]);
+  });
+});
+
+// #1400: instead of failing a patchless file closed outright, resolve its
+// HEAD blob via the caller-injected fetchBlob (same DI seam closedCommitRefs'
+// refState callback uses, keeping this file network-free).
+describe("scanUnscannableFiles", () => {
+  it("a clean fetch resolves into blobs", async () => {
+    const files = [{ filename: "big.json", status: "modified", changes: 500 }];
+    const fetchBlob = async (filename: string) => `contents of ${filename}`;
+    const result = await scanUnscannableFiles(files, fetchBlob);
+    expect(result).toEqual({ blobs: ["contents of big.json"], unresolved: [] });
+  });
+
+  // #1191: a rejected fetch must return ONLY the bare filename — never a
+  // formatted message naming the reason — so it can flow back through the
+  // existing count-only unscannableFiles check without ever carrying a
+  // denylisted term into a public-facing status description.
+  it("a rejected fetch names the bare filename in unresolved, never a formatted message", async () => {
+    const files = [{ filename: "big.json", status: "modified", changes: 500 }];
+    const fetchBlob = async () => { throw new Error("fetch big.json@headsha failed: oversized"); };
+    const result = await scanUnscannableFiles(files, fetchBlob);
+    expect(result.blobs).toEqual([]);
+    expect(result.unresolved).toEqual(["big.json"]);
+  });
+
+  it("a non-Error rejection still names the bare filename in unresolved", async () => {
+    const files = [{ filename: "big.json", status: "modified", changes: 500 }];
+    const fetchBlob = async () => { throw "boom"; };
+    const result = await scanUnscannableFiles(files, fetchBlob);
+    expect(result.unresolved).toEqual(["big.json"]);
+  });
+
+  it("never calls fetchBlob for a removed file or a pure rename/copy (changes: 0)", async () => {
+    const files = [
+      { filename: "old.ts", status: "removed" },
+      { filename: "new.md", previous_filename: "old.md", status: "renamed", changes: 0 },
+      { filename: "copy.md", status: "copied", changes: 0 },
+      { filename: "a.ts", patch: "diff", status: "modified" },
+    ];
+    const calls: string[] = [];
+    const fetchBlob = async (filename: string) => { calls.push(filename); return "x"; };
+    const result = await scanUnscannableFiles(files, fetchBlob);
+    expect(calls).toEqual([]);
+    expect(result).toEqual({ blobs: [], unresolved: [] });
+  });
+
+  it("calls fetchBlob once per unscannable file, in order", async () => {
+    const files = [
+      { filename: "one.png", status: "modified" },
+      { filename: "two.png", status: "modified" },
+      { filename: "three.png", status: "modified" },
+    ];
+    const calls: string[] = [];
+    const fetchBlob = async (filename: string) => { calls.push(filename); return `blob:${filename}`; };
+    const result = await scanUnscannableFiles(files, fetchBlob);
+    expect(calls).toEqual(["one.png", "two.png", "three.png"]);
+    expect(result.blobs).toEqual(["blob:one.png", "blob:two.png", "blob:three.png"]);
+  });
+
+  // #1511 security review Finding 3: COMPARE_FILE_CAP (api.ts) allows up to
+  // 300 changed files; worst case all 300 patchless, each up to the 1MB
+  // per-file cap = up to 300MB buffered/joined in one Worker invocation with
+  // no TOTAL cap. UNSCANNABLE_TOTAL_BYTES_CAP bounds that pathological case —
+  // a file skipped once the running total crosses it must still fail closed
+  // (land in `unresolved`), never a silently dropped file, and the skip must
+  // happen BEFORE the network call (fetchBlob never called for it).
+  describe("a total-byte cap across one precheck run (#1511 security review Finding 3)", () => {
+    it("skips fetchBlob for every file once the running total meets/exceeds the cap, failing them closed into unresolved", async () => {
+      const files = [
+        { filename: "one.json", status: "modified", changes: 500 },
+        { filename: "two.json", status: "modified", changes: 500 },
+        { filename: "three.json", status: "modified", changes: 500 },
+      ];
+      const calls: string[] = [];
+      // one.json alone meets the cap exactly, so two.json/three.json must be
+      // skipped entirely — never fetched, never dropped silently.
+      const bigText = "x".repeat(UNSCANNABLE_TOTAL_BYTES_CAP);
+      const fetchBlob = async (filename: string) => { calls.push(filename); return bigText; };
+      const result = await scanUnscannableFiles(files, fetchBlob);
+      expect(calls).toEqual(["one.json"]);
+      expect(result.blobs).toEqual([bigText]);
+      expect(result.unresolved).toEqual(["two.json", "three.json"]);
+    });
+
+    it("a running total comfortably under the cap fetches every file normally", async () => {
+      const files = [
+        { filename: "one.json", status: "modified", changes: 500 },
+        { filename: "two.json", status: "modified", changes: 500 },
+      ];
+      const calls: string[] = [];
+      const fetchBlob = async (filename: string) => { calls.push(filename); return "small contents"; };
+      const result = await scanUnscannableFiles(files, fetchBlob);
+      expect(calls).toEqual(["one.json", "two.json"]);
+      expect(result.unresolved).toEqual([]);
+    });
   });
 });
 
