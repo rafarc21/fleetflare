@@ -253,7 +253,7 @@ export async function fetchHeadBlobText(
 ): Promise<string> {
   const bytes = await fetchContentsBytesCapped(token, repo, path, ref, UNSCANNABLE_BLOB_MAX_BYTES, "unscannable-blob");
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
   } catch {
     throw new Error(`fetch ${path}@${ref} failed: not UTF-8 text (binary)`);
   }
