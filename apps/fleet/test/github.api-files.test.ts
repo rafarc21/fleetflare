@@ -348,16 +348,43 @@ describe("fetchHeadBlobText", () => {
   // resolves to a DIRECTORY, always answers a JSON array of entry objects —
   // regardless of the Accept header sent. A fetch misrouted by the
   // unescaped-fragment bug above would land on a directory rather than the
-  // intended file; this check catches that shape.
-  describe("directory-listing rejection (#1511 security review Finding 1)", () => {
-    it("rejects a directory-shaped JSON array response, naming the directory listing", async () => {
-      respond = () => Response.json([{ type: "dir", path: "x", name: "x", sha: "abc" }]);
+  // intended file; this check catches that shape. #1513 review: requires
+  // type+path+sha+url on EVERY element (not just type+path on the first) —
+  // a legitimate generated JSON file (route manifest, permission list, i18n
+  // catalog) can plausibly be an array of objects carrying type+path alone,
+  // and that collision case must scan normally, never reject.
+  describe("directory-listing rejection (#1511/#1513 security review Finding 1)", () => {
+    it("rejects a directory-shaped JSON array response (full type+path+sha+url shape), naming the directory listing", async () => {
+      respond = () => Response.json([{ type: "dir", path: "x", name: "x", sha: "abc", url: "https://api.github.com/repos/o/r/contents/x" }]);
       await expect(fetchHeadBlobText("tok", "o/r", "some/dir", "main")).rejects.toThrow(/directory listing/);
     });
 
-    it("rejects an EMPTY directory's JSON array response too", async () => {
+    it("rejects a directory listing with MULTIPLE entries only when EVERY element carries the full shape", async () => {
+      respond = () => Response.json([
+        { type: "file", path: "a", sha: "aaa", url: "https://api.github.com/repos/o/r/contents/a" },
+        { type: "dir", path: "b", sha: "bbb", url: "https://api.github.com/repos/o/r/contents/b" },
+      ]);
+      await expect(fetchHeadBlobText("tok", "o/r", "some/dir", "main")).rejects.toThrow(/directory listing/);
+    });
+
+    // #1513 review: the exact collision this feature's own trigger case
+    // (a generated JSON snapshot) could plausibly produce — an array of
+    // objects carrying type+path but NOT sha+url. Must scan normally, not
+    // be rejected as a directory listing.
+    it("does NOT reject an array of objects shaped like {type, path} but missing sha/url — the real-file collision case", async () => {
+      const body = [
+        { type: "route", path: "/api/users" },
+        { type: "route", path: "/api/orders" },
+      ];
+      respond = () => Response.json(body);
+      const text = await fetchHeadBlobText("tok", "o/r", "routes.json", "main");
+      expect(text).toBe(JSON.stringify(body));
+    });
+
+    it("does NOT reject an EMPTY JSON array response — an empty array is ordinary file content, not flagged as a directory", async () => {
       respond = () => Response.json([]);
-      await expect(fetchHeadBlobText("tok", "o/r", "some/empty-dir", "main")).rejects.toThrow(/directory listing/);
+      const text = await fetchHeadBlobText("tok", "o/r", "some/empty-list.json", "main");
+      expect(text).toBe("[]");
     });
 
     it("does NOT reject an ordinary JSON object body as a directory listing", async () => {

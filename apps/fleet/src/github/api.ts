@@ -235,6 +235,10 @@ async function fetchContentsBytesCapped(
     chunks.push(value);
     total += value.length;
     if (total > maxBytes) {
+      // #1513 review: cancel the reader before throwing — the whole point of
+      // streaming is to bound resource consumption on an oversized body, and
+      // leaving it uncancelled on the abort path undermines that.
+      await reader.cancel();
       throw new Error(
         `fetch ${path}@${ref} failed: response is ${total} bytes, exceeds the ` +
         `${maxBytes}-byte ${capLabel} cap`,
@@ -332,34 +336,40 @@ export async function fetchHeadBlobText(
   }
   // #1511 security review Finding 1: GitHub's Contents API, when `path`
   // resolves to a DIRECTORY, ignores the raw accept header and always answers
-  // a JSON array of entry objects (each carrying at least `type`/`path`
-  // string fields) — regardless of what media type was requested. A real
-  // scanned file's text, even a generated JSON snapshot (the #1400 trigger
-  // case), essentially never coincidentally takes that exact shape: a JSON
-  // ARRAY whose elements are all plain objects carrying GitHub's OWN `type`
-  // AND `path` keys together. This is narrow by design — any other JSON
-  // shape, or a parse failure, is an ordinary file, not an error here — so it
-  // only catches a fetch that was actually misrouted onto a directory (e.g.
-  // by Finding 1's URL-fragment bug above, before that fix).
+  // a JSON array of entry objects — regardless of what media type was
+  // requested. #1513 review: `type`+`path` alone is too loose — a legitimate
+  // generated JSON file (route manifests, permission lists, i18n catalogs —
+  // exactly the #1400 trigger file class) can plausibly be an array of
+  // objects that happen to carry both. Every real directory-entry object also
+  // carries `sha` and `url` (both strings); requiring type+path+sha+url
+  // together, on EVERY element (not just the first), is impractical for
+  // organic file content to coincidentally replicate. An EMPTY array is not
+  // flagged at all: a diffed compare-API filename always points at a real
+  // blob (a directory is never one), so an empty listing should not arise
+  // from a correctly-encoded path in practice, and an empty array is far more
+  // likely to be a legitimate empty-array file. Any other JSON shape, or a
+  // parse failure, is an ordinary file, not an error here.
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
     return text;
   }
-  if (Array.isArray(parsed) && (parsed.length === 0 || isDirectoryEntry(parsed[0]))) {
+  if (Array.isArray(parsed) && parsed.length > 0 && parsed.every(isDirectoryEntry)) {
     throw new Error(`fetch ${path}@${ref} failed: resolved to a directory listing, not a file`);
   }
   return text;
 }
 
 /** One element of GitHub's Contents-API directory-listing shape: a plain
- *  object carrying string `type` and `path` fields. See fetchHeadBlobText's
- *  own doc above for why this heuristic is deliberately this narrow. */
+ *  object carrying string `type`, `path`, `sha` and `url` fields. See
+ *  fetchHeadBlobText's own doc above for why this heuristic requires all
+ *  four, on every element, rather than just the first's `type`+`path`. */
 function isDirectoryEntry(x: unknown): boolean {
-  return x !== null && typeof x === "object"
-    && typeof (x as { type?: unknown }).type === "string"
-    && typeof (x as { path?: unknown }).path === "string";
+  if (x === null || typeof x !== "object") return false;
+  const e = x as { type?: unknown; path?: unknown; sha?: unknown; url?: unknown };
+  return typeof e.type === "string" && typeof e.path === "string"
+    && typeof e.sha === "string" && typeof e.url === "string";
 }
 
 /**
