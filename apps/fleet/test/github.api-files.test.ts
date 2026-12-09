@@ -4,7 +4,7 @@ import {
   mergePullRequest, fetchRepoFile, listInstallationRepos, createRepoFile,
   getDefaultBranch, commitFilesOnNewBranch, openPullRequest,
   BLUEPRINT_FILE_MAX_BYTES, INSTALLATION_REPOS_PAGE_SIZE, INSTALLATION_REPOS_MAX_PAGES,
-  upsertRepoFile,
+  upsertRepoFile, fetchHeadBlobText, UNSCANNABLE_BLOB_MAX_BYTES,
 } from "../src/github/api";
 import { doneRecordPutter } from "../src/studio/do";
 
@@ -193,6 +193,118 @@ describe("fetchRepoFile", () => {
       const text = await fetchRepoFile("tok", "o/r", "fleet.json", "main");
       expect(text.length).toBe(BLUEPRINT_FILE_MAX_BYTES);
     });
+  });
+});
+
+// #1400: the gate precheck's blob-fetch path for files GitHub's compare API
+// sent no `patch` for — same Contents-API-raw-media-type + size-cap shape as
+// fetchRepoFile, but against the larger UNSCANNABLE_BLOB_MAX_BYTES, plus a
+// strict UTF-8 decode (a binary blob must fail closed, not be "scanned" as
+// garbled text).
+describe("fetchHeadBlobText", () => {
+  it("GETs the Contents API with the raw media type, authenticated, and returns the body text as-is", async () => {
+    respond = () => new Response("plain text contents\n", { status: 200 });
+    const text = await fetchHeadBlobText("tok", "o/r", "big.json", "a".repeat(40));
+
+    expect(text).toBe("plain text contents\n");
+    expect(calls[0].url).toBe(`https://api.github.com/repos/o/r/contents/big.json?ref=${"a".repeat(40)}`);
+    expect(calls[0].headers.authorization).toBe("Bearer tok");
+    expect(calls[0].headers.accept).toBe("application/vnd.github.raw+json");
+    expect(calls[0].headers).toEqual({
+      authorization: "Bearer tok",
+      accept: "application/vnd.github.raw+json",
+      "user-agent": "fleetflare",
+    });
+  });
+
+  it("URL-encodes the ref", async () => {
+    respond = () => new Response("{}", { status: 200 });
+    await fetchHeadBlobText("tok", "o/r", "big.json", "feature/x y");
+    expect(calls[0].url).toContain("ref=feature%2Fx%20y");
+  });
+
+  it("surfaces GitHub's reason (e.g. Not Found for a bad path/ref) rather than swallowing it", async () => {
+    respond = () => new Response('{"message":"Not Found"}', { status: 404 });
+    await expect(fetchHeadBlobText("tok", "o/r", "missing.json", "main")).rejects.toThrow(/Not Found/);
+  });
+
+  it("never leaks the token into the thrown error message", async () => {
+    respond = () => new Response("unauthorized", { status: 401 });
+    try {
+      await fetchHeadBlobText("super-secret-token", "o/r", "big.json", "main");
+      expect.unreachable();
+    } catch (err) {
+      expect((err as Error).message).not.toContain("super-secret-token");
+    }
+  });
+
+  describe("size cap", () => {
+    it("rejects on an HONEST Content-Length that truthfully declares a size over the cap — before ever reading the body", async () => {
+      const declared = UNSCANNABLE_BLOB_MAX_BYTES + 1;
+      respond = () => new Response("this body is never even read", {
+        status: 200,
+        headers: { "content-length": String(declared) },
+      });
+      try {
+        await fetchHeadBlobText("tok", "o/r", "big.json", "main");
+        expect.unreachable();
+      } catch (err) {
+        const msg = (err as Error).message;
+        expect(msg).toContain("big.json");
+        expect(msg).toContain("main");
+        expect(msg).toContain(String(declared));
+        expect(msg).toContain(String(UNSCANNABLE_BLOB_MAX_BYTES));
+      }
+    });
+
+    it("rejects an oversized body even with a LYING (absent) Content-Length — the actual-byte-length check is not optional", async () => {
+      const bigBody = "x".repeat(UNSCANNABLE_BLOB_MAX_BYTES + 1000);
+      respond = () => new Response(bigBody, { status: 200 }); // no content-length header at all
+      try {
+        await fetchHeadBlobText("tok", "o/r", "big.json", "v1");
+        expect.unreachable();
+      } catch (err) {
+        const msg = (err as Error).message;
+        expect(msg).toContain("big.json");
+        expect(msg).toContain("v1");
+        expect(msg).toContain(String(bigBody.length));
+      }
+    });
+
+    it("rejects an oversized body when Content-Length LIES LOW (declares under the cap, actual content is over)", async () => {
+      const bigBody = "y".repeat(UNSCANNABLE_BLOB_MAX_BYTES + 1000);
+      respond = () => new Response(bigBody, { status: 200, headers: { "content-length": "10" } });
+      await expect(fetchHeadBlobText("tok", "o/r", "big.json", "main")).rejects.toThrow(/exceeds/);
+    });
+
+    it("accepts content comfortably under the cap, with an honest Content-Length present", async () => {
+      const smallBody = "plain text contents\n";
+      respond = () => new Response(smallBody, {
+        status: 200,
+        headers: { "content-length": String(smallBody.length) },
+      });
+      const text = await fetchHeadBlobText("tok", "o/r", "big.json", "main");
+      expect(text).toBe(smallBody);
+    });
+
+    it("accepts content exactly at the cap boundary", async () => {
+      const exactBody = "z".repeat(UNSCANNABLE_BLOB_MAX_BYTES);
+      respond = () => new Response(exactBody, { status: 200 });
+      const text = await fetchHeadBlobText("tok", "o/r", "big.json", "main");
+      expect(text.length).toBe(UNSCANNABLE_BLOB_MAX_BYTES);
+    });
+  });
+
+  it("rejects a binary (non-UTF-8) body, naming the file and that it's binary — never 'scanning' garbled text", async () => {
+    respond = () => new Response(new Uint8Array([0xff, 0xfe, 0x00, 0x01]).buffer, { status: 200 });
+    try {
+      await fetchHeadBlobText("tok", "o/r", "bin/blob.png", "main");
+      expect.unreachable();
+    } catch (err) {
+      const msg = (err as Error).message;
+      expect(msg).toContain("bin/blob.png");
+      expect(msg).toMatch(/not UTF-8 text|binary/);
+    }
   });
 });
 

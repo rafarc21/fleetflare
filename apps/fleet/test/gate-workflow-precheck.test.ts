@@ -147,6 +147,13 @@ let headSameRepo = false;
 // parses to an empty allowlist; the #1388 test sets the full shape (array form
 // + head:true + trustOwnApp + two repos).
 let gateSecretsRaw = "{}";
+// #1400: a compare file GitHub sent no `patch` for (big.json) — only added to
+// the compare's files list when a test opts in, so every pre-existing test's
+// compare stays exactly its original one file.
+let includeBigJsonFile = false;
+// #1400: the HEAD blob fetchHeadBlobText reads for big.json — clean text by
+// default, flipped to a leaky one in the leak-hit test.
+let bigJsonBlobResponse: () => Response = () => new Response("plain generated contents\n", { status: 200 });
 
 function json(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -228,7 +235,12 @@ function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Respon
     return Promise.resolve(json({
       ahead_by: 1,
       merge_base_commit: { sha: MERGE_BASE },
-      files: [{ filename: "docs/readme.md", status: "modified", patch: "@@ -1 +1 @@\n+updated", changes: 1 }],
+      files: [
+        { filename: "docs/readme.md", status: "modified", patch: "@@ -1 +1 @@\n+updated", changes: 1 },
+        // #1400: a patchless file (GitHub omitted `patch`), only present when a
+        // test opts in.
+        ...(includeBigJsonFile ? [{ filename: "big.json", status: "modified", changes: 500 }] : []),
+      ],
       commits: [{
         commit: {
           author: { name: "Acme Dev", email: "dev@example.com" },
@@ -237,6 +249,12 @@ function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Respon
         },
       }],
     }));
+  }
+  if (method === "GET" && new RegExp(`/contents/big\\.json\\?ref=${HEAD}$`).test(url)) {
+    // #1400: fetchHeadBlobText's HEAD-blob read for the one patchless file in
+    // the compare, served back raw (same shape fetchRepoFile's raw media type
+    // gets).
+    return Promise.resolve(bigJsonBlobResponse());
   }
   if (method === "GET" && /\/contents\/fleet\.json\?ref=/.test(url)) {
     // Every fleet.json read (the fleet repo's at HEAD, and the PR repo's at
@@ -292,6 +310,8 @@ beforeEach(() => {
   statusPostFailOn = new Set();
   headSameRepo = false;
   gateSecretsRaw = "{}";
+  includeBigJsonFile = false;
+  bigJsonBlobResponse = () => new Response("plain generated contents\n", { status: 200 });
   realFetch = globalThis.fetch;
   globalThis.fetch = mockFetch as unknown as typeof globalThis.fetch;
 });
@@ -1119,6 +1139,69 @@ describe("GateWorkflow.run() precheck via the Workflows engine (#1191)", () => {
 
       const out = await instance.getOutput() as { state: string };
       expect(out.state).toBe("success");
+    } finally {
+      await instance.dispose();
+    }
+  }, 60_000);
+
+  // #1400: a file GitHub's compare API sent no `patch` for (big.json) no
+  // longer fails the precheck outright — its HEAD blob is fetched and
+  // scanned. A clean blob reaches the skip-path success, same as if the file
+  // were never flagged at all.
+  it("#1400: a patchless file's clean HEAD blob is scanned instead of failing closed", async () => {
+    const e = workflowEnv();
+    e.GITHUB_TOKEN = "github_pat_TESTONLY_not_real";
+    e.GITHUB_REPO_AUTH = "";
+    e.FLEET_OPS_REPO = "acme/ops";
+    commitMessage = "clean";
+    titleFlipsOnRecheck = false;
+    includeBigJsonFile = true;
+    bigJsonBlobResponse = () => new Response("plain generated contents\n", { status: 200 });
+
+    const instance = await introspectWorkflowInstance(e.GATE_WORKFLOW, "gate-precheck-blob-scan-clean");
+    try {
+      await instance.modify(async (m) => { await m.disableSleeps(); });
+      await e.GATE_WORKFLOW.create({ id: "gate-precheck-blob-scan-clean", params: { repo: REPO, pr: PR } });
+      await instance.waitForStatus("complete");
+
+      const out = await instance.getOutput() as { state: string; description?: string };
+      expect(out).toMatchObject({ state: "success", description: "no gated paths changed" });
+      expect(out.description).not.toContain("no diff to scan");
+
+      expect(recorded.some((r) =>
+        r.method === "GET" && new RegExp(`/contents/big\\.json\\?ref=${HEAD}$`).test(r.url))).toBe(true);
+    } finally {
+      await instance.dispose();
+    }
+  }, 60_000);
+
+  // #1400: a patchless file's HEAD blob containing an ops-denylist term fails
+  // the precheck with a leak-hit description, never the generic "no diff to
+  // scan" (which is now dead-but-tested code for direct unit callers only).
+  it("#1400: a patchless file's leaky HEAD blob fails with a leak-hit description, not 'no diff to scan'", async () => {
+    const e = workflowEnv();
+    e.GITHUB_TOKEN = "github_pat_TESTONLY_not_real";
+    e.GITHUB_REPO_AUTH = "";
+    e.FLEET_OPS_REPO = "acme/ops";
+    commitMessage = "clean";
+    titleFlipsOnRecheck = false;
+    includeBigJsonFile = true;
+    bigJsonBlobResponse = () => new Response("leaked acmeclient secret\n", { status: 200 });
+
+    const instance = await introspectWorkflowInstance(e.GATE_WORKFLOW, "gate-precheck-blob-scan-leak");
+    try {
+      await instance.modify(async (m) => { await m.disableSleeps(); });
+      await e.GATE_WORKFLOW.create({ id: "gate-precheck-blob-scan-leak", params: { repo: REPO, pr: PR } });
+      await instance.waitForStatus("complete");
+
+      const out = await instance.getOutput() as { state: string; description?: string };
+      expect(out.state).toBe("failure");
+      expect(out.description).not.toContain("no diff to scan");
+      expect(out.description).toContain("#1");
+
+      const post = recorded.find((r) => r.method === "POST" && /\/statuses\//.test(r.url));
+      expect(post).toBeDefined();
+      expect((post!.body as { description?: string }).description).not.toContain("no diff to scan");
     } finally {
       await instance.dispose();
     }
