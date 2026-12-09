@@ -125,6 +125,66 @@ export async function mergePullRequest(
 export const BLUEPRINT_FILE_MAX_BYTES = 262_144; // 256KB
 
 /**
+ * The Contents-API raw-media-type fetch mechanism fetchRepoFile and
+ * fetchHeadBlobText both need: the GET call itself, GitHub's-own-words error
+ * passthrough on a non-ok response, and the two-stage Content-Length-then-
+ * actual-bytes size cap (see fetchRepoFile's own doc below for why both
+ * stages are checked). `maxBytes` and `capLabel` are the only things the two
+ * callers diverge on — their actual cap VALUES stay separate, exported
+ * constants (BLUEPRINT_FILE_MAX_BYTES above, UNSCANNABLE_BLOB_MAX_BYTES
+ * below), free to move independently; only this mechanism is shared.
+ *
+ * Deliberately NOT routed through ghRequest: its Content-Length guard must
+ * reject an oversized DECLARED response before the body is ever buffered,
+ * and ghRequest always reads the text first.
+ *
+ * Returns the raw bytes undecoded — each caller decodes however fits its own
+ * cap's reasoning (fetchRepoFile: a plain, non-fatal decode; fetchHeadBlobText:
+ * a strict UTF-8 decode that fails closed on a binary blob).
+ */
+async function fetchContentsBytesCapped(
+  token: string, repo: string, path: string, ref: string, maxBytes: number, capLabel: string,
+): Promise<Uint8Array> {
+  const res = await fetch(
+    `https://api.github.com/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`,
+    {
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: "application/vnd.github.raw+json",
+        "user-agent": USER_AGENT,
+      },
+    },
+  );
+  if (!res.ok) {
+    // Same "pass GitHub's own words through" rule as mergePullRequest —
+    // "Not Found" (bad path/ref) and rate-limit messages are both already
+    // clear. The token never appears in this message.
+    throw new Error(`fetch ${path}@${ref} failed (${res.status}): ${(await res.text()).slice(0, 300)}`);
+  }
+
+  const declaredLength = res.headers.get("content-length");
+  if (declaredLength !== null) {
+    const declared = Number(declaredLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error(
+        `fetch ${path}@${ref} failed: declared size ${declared} bytes exceeds the ` +
+        `${maxBytes}-byte ${capLabel} cap`,
+      );
+    }
+  }
+
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.length > maxBytes) {
+    throw new Error(
+      `fetch ${path}@${ref} failed: response is ${bytes.length} bytes, exceeds the ` +
+      `${maxBytes}-byte ${capLabel} cap`,
+    );
+  }
+
+  return bytes;
+}
+
+/**
  * Fetches one file's raw text from a repo at a ref (branch, tag, or sha),
  * authenticated with a short-lived installation token the caller mints —
  * this module never mints its own, same convention mergePullRequest above
@@ -155,47 +215,11 @@ export const BLUEPRINT_FILE_MAX_BYTES = 262_144; // 256KB
 export async function fetchRepoFile(
   token: string, repo: string, path: string, ref: string,
 ): Promise<string> {
-  // Deliberately NOT routed through ghRequest: its Content-Length guard must
-  // reject an oversized DECLARED response before the body is ever buffered,
-  // and ghRequest always reads the text first.
-  const res = await fetch(
-    `https://api.github.com/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`,
-    {
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/vnd.github.raw+json",
-        "user-agent": USER_AGENT,
-      },
-    },
-  );
-  if (!res.ok) {
-    // Same "pass GitHub's own words through" rule as mergePullRequest —
-    // "Not Found" (bad path/ref) and rate-limit messages are both already
-    // clear. The token never appears in this message.
-    throw new Error(`fetch ${path}@${ref} failed (${res.status}): ${(await res.text()).slice(0, 300)}`);
-  }
-
-  const declaredLength = res.headers.get("content-length");
-  if (declaredLength !== null) {
-    const declared = Number(declaredLength);
-    if (Number.isFinite(declared) && declared > BLUEPRINT_FILE_MAX_BYTES) {
-      throw new Error(
-        `fetch ${path}@${ref} failed: declared size ${declared} bytes exceeds the ` +
-        `${BLUEPRINT_FILE_MAX_BYTES}-byte blueprint file cap`,
-      );
-    }
-  }
-
-  const text = await res.text();
-  const actualBytes = new TextEncoder().encode(text).length;
-  if (actualBytes > BLUEPRINT_FILE_MAX_BYTES) {
-    throw new Error(
-      `fetch ${path}@${ref} failed: response is ${actualBytes} bytes, exceeds the ` +
-      `${BLUEPRINT_FILE_MAX_BYTES}-byte blueprint file cap`,
-    );
-  }
-
-  return text;
+  const bytes = await fetchContentsBytesCapped(token, repo, path, ref, BLUEPRINT_FILE_MAX_BYTES, "blueprint file");
+  // Plain (non-fatal) decode: fetchRepoFile's callers (blueprint/role/org
+  // files) have always tolerated whatever res.text() would have produced —
+  // no strict UTF-8 requirement here, unlike fetchHeadBlobText below.
+  return new TextDecoder().decode(bytes);
 }
 
 /**
@@ -212,10 +236,12 @@ export const UNSCANNABLE_BLOB_MAX_BYTES = 1_048_576; // 1MB
 /**
  * Fetches one file's HEAD blob as text, for the gate precheck's #1400 blob
  * scan — same Contents-API raw-media-type call, error-passthrough, and
- * Content-Length-then-actual-bytes size cap as fetchRepoFile above, but
- * against UNSCANNABLE_BLOB_MAX_BYTES (this function's own, larger cap).
- * Deliberately NOT reused from fetchRepoFile: that function's cap and this
- * one's serve different callers and must stay free to diverge.
+ * Content-Length-then-actual-bytes size cap as fetchRepoFile above (shared
+ * via fetchContentsBytesCapped), but against UNSCANNABLE_BLOB_MAX_BYTES
+ * (this function's own, larger cap). The cap VALUE is deliberately not
+ * shared with fetchRepoFile's: that function's cap and this one's serve
+ * different callers and must stay free to diverge; only the fetch mechanism
+ * underneath is reused.
  *
  * One further check fetchRepoFile does not need: the bytes are decoded with
  * a STRICT UTF-8 decoder. A binary file (PNG, etc.) does not decode — that
@@ -225,45 +251,7 @@ export const UNSCANNABLE_BLOB_MAX_BYTES = 1_048_576; // 1MB
 export async function fetchHeadBlobText(
   token: string, repo: string, path: string, ref: string,
 ): Promise<string> {
-  // Deliberately NOT routed through ghRequest: its Content-Length guard must
-  // reject an oversized DECLARED response before the body is ever buffered,
-  // and ghRequest always reads the text first.
-  const res = await fetch(
-    `https://api.github.com/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`,
-    {
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/vnd.github.raw+json",
-        "user-agent": USER_AGENT,
-      },
-    },
-  );
-  if (!res.ok) {
-    // Same "pass GitHub's own words through" rule as fetchRepoFile — "Not
-    // Found" (bad path/ref) and rate-limit messages are both already clear.
-    // The token never appears in this message.
-    throw new Error(`fetch ${path}@${ref} failed (${res.status}): ${(await res.text()).slice(0, 300)}`);
-  }
-
-  const declaredLength = res.headers.get("content-length");
-  if (declaredLength !== null) {
-    const declared = Number(declaredLength);
-    if (Number.isFinite(declared) && declared > UNSCANNABLE_BLOB_MAX_BYTES) {
-      throw new Error(
-        `fetch ${path}@${ref} failed: declared size ${declared} bytes exceeds the ` +
-        `${UNSCANNABLE_BLOB_MAX_BYTES}-byte unscannable-blob cap`,
-      );
-    }
-  }
-
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  if (bytes.length > UNSCANNABLE_BLOB_MAX_BYTES) {
-    throw new Error(
-      `fetch ${path}@${ref} failed: response is ${bytes.length} bytes, exceeds the ` +
-      `${UNSCANNABLE_BLOB_MAX_BYTES}-byte unscannable-blob cap`,
-    );
-  }
-
+  const bytes = await fetchContentsBytesCapped(token, repo, path, ref, UNSCANNABLE_BLOB_MAX_BYTES, "unscannable-blob");
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {

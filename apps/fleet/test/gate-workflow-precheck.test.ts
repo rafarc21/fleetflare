@@ -1177,7 +1177,9 @@ describe("GateWorkflow.run() precheck via the Workflows engine (#1191)", () => {
 
   // #1400: a patchless file's HEAD blob containing an ops-denylist term fails
   // the precheck with a leak-hit description, never the generic "no diff to
-  // scan" (which is now dead-but-tested code for direct unit callers only).
+  // scan" — that generic message is still live in production (#1191/#1400:
+  // it covers a file still unresolved after a failed blob-fetch attempt),
+  // it just is not what a SUCCESSFULLY fetched, leaky blob triggers here.
   it("#1400: a patchless file's leaky HEAD blob fails with a leak-hit description, not 'no diff to scan'", async () => {
     const e = workflowEnv();
     e.GITHUB_TOKEN = "github_pat_TESTONLY_not_real";

@@ -298,8 +298,14 @@ export class GateWorkflow extends WorkflowEntrypoint<Env, GateWorkflowParams> {
       // rare path). A confirmed-private repo skips the fetch entirely, same
       // reason the leak scan itself skips it — leaks cannot leave it.
       const blobScan = resolved.private
-        ? { blobs: [] as string[], failures: [] as string[] }
+        ? { blobs: [] as string[], unresolved: [] as string[] }
         : await scanUnscannableFiles(compare.files, (filename) => fetchHeadBlobText(token, repo, filename, resolved.headSha));
+      // #1400/#1191: only the files scanUnscannableFiles' own fetch attempt
+      // left unresolved flow through mergePrecheckFailures' `files` — a file
+      // whose blob WAS fetched is no longer "unscannable" (it got scanned,
+      // via blobScan.blobs above), so it must not also count here.
+      const unresolvedFilenames = new Set(blobScan.unresolved);
+      const stillUnscannableFiles = compare.files.filter((f) => unresolvedFilenames.has(f.filename));
       const commitMessages = compare.commits.map((c) => c.message);
       // #1430: a commit keyword naming only already-closed refs closes nothing.
       // #1434 r2: each ref is looked up under its OWN repo's token (memoized) —
@@ -321,12 +327,10 @@ export class GateWorkflow extends WorkflowEntrypoint<Env, GateWorkflowParams> {
           ],
           private: resolved.private, truncated: compare.truncated,
           commitMessages, repo, closedRefs, closedRefsOverCap: overCap,
-          // #1400: every file unscannableFiles would flag here was already
-          // resolved one way or the other by scanUnscannableFiles above — the
-          // generic count-based check below becomes dead code in production,
-          // intentionally, replaced by the named per-file blobScanFailures.
-          files: [],
-          blobScanFailures: blobScan.failures,
+          // #1400: a file whose blob fetch succeeded is excluded (scanned, not
+          // unscannable); only a file still unresolved after the attempt
+          // reaches the existing count-only unscannableFiles check (#1191).
+          files: stillUnscannableFiles,
         }),
         warningSummary: commitRefWarningSummary(warnings),
       };

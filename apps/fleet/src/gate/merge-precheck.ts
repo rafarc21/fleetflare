@@ -153,33 +153,43 @@ export function unscannableFiles(
     .map((f) => f.filename);
 }
 
-/** #1400: scanUnscannableFiles' result — resolved blob text, or a per-file
- *  failure, for every file unscannableFiles flags. */
-export interface BlobScanResult { blobs: string[]; failures: string[] }
+/** #1400: scanUnscannableFiles' result — resolved blob text for every file
+ *  whose fetch succeeded, plus the filenames still unresolved after a failed
+ *  fetch attempt (network error, binary, oversize — fetchHeadBlobText's own
+ *  checks). `unresolved` carries ONLY filenames, never a formatted message:
+ *  it flows back into unscannableFiles' own count-only path
+ *  (mergePrecheckFailures' `files` filter), the one #1191 already made safe
+ *  — a filename can carry a denylisted term, so it must never reach a
+ *  public-facing description on its own. */
+export interface BlobScanResult { blobs: string[]; unresolved: string[] }
 
 /** #1400: instead of failing a patchless file closed outright, resolve its
  *  HEAD blob via the caller-injected fetchBlob — same dependency-injection
  *  seam closedCommitRefs' refState callback above already uses, so this file
- *  stays network-free and bun-testable. A fetch failure (network error,
- *  binary, oversize — fetchHeadBlobText's own checks) becomes a per-file,
- *  capped failure naming the filename + reason, never a silent pass. This
+ *  stays network-free and bun-testable. A fetch failure is logged (filename +
+ *  reason, same `console.error`-to-log-only pattern closedCommitRefs above
+ *  uses for its own unreadable-ref case) and the filename is returned in
+ *  `unresolved` — never built into a public-facing message here. This
  *  function does not itself leak-scan anything; the caller merges `blobs`
- *  into the blobs array mergePrecheckFailures' own leakFailure scans. */
+ *  into the blobs array mergePrecheckFailures' own leakFailure scans, and
+ *  routes `unresolved` back through mergePrecheckFailures' `files` so the
+ *  existing count-only unscannableFiles check covers it (#1191). */
 export async function scanUnscannableFiles(
   files: { filename: string; previous_filename?: string; patch?: string; status?: string; changes?: number }[],
   fetchBlob: (filename: string) => Promise<string>,
 ): Promise<BlobScanResult> {
   const blobs: string[] = [];
-  const failures: string[] = [];
+  const unresolved: string[] = [];
   for (const filename of unscannableFiles(files)) {
     try {
       blobs.push(await fetchBlob(filename));
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      failures.push(capStatusDescription(`${UNSCANNABLE_FILE_FAILURE}${filename}: ${reason}`));
+      console.error(`gate precheck: blob fetch for ${filename} failed, leaving it unscannable`, reason);
+      unresolved.push(filename);
     }
   }
-  return { blobs, failures };
+  return { blobs, unresolved };
 }
 
 /** #1176: every text the precheck scans, assembled from one compare view:
@@ -241,13 +251,12 @@ export interface MergePrecheckInput {
   /** #1434 r2: the number of unique commit refs when they exceeded the cap —
    *  the lookups were skipped, so the run goes red naming this count. */
   closedRefsOverCap?: number;
-  /** #1176: the compare's files, for the patchless-file fail-closed check. */
+  /** #1176: the compare's files, for the patchless-file fail-closed check.
+   *  #1400: the caller passes only the files scanUnscannableFiles' own fetch
+   *  attempt left unresolved — a file whose blob WAS fetched is no longer
+   *  "unscannable" (it got scanned, via `blobs` above), so it must not flow
+   *  through here a second time. */
   files?: { filename: string; previous_filename?: string; patch?: string; status?: string; changes?: number }[];
-  /** #1400: already-formatted, already-capped per-file "could not scan" failures
-   *  (blob fetch error / binary / oversize) the caller resolved via scanUnscannableFiles
-   *  before calling this — pushed verbatim, same gating as the leak scan (skipped
-   *  entirely for a confirmed-private repo, same as leakFailure above). */
-  blobScanFailures?: string[];
 }
 
 export function mergePrecheckFailures(input: MergePrecheckInput): string[] {
@@ -283,13 +292,12 @@ export function mergePrecheckFailures(input: MergePrecheckInput): string[] {
   const unscannable = unscannableFiles(input.files ?? []);
   if (unscannable.length > 0) {
     // #1191: a count, never the filenames — a filename can carry a denylisted term.
+    // #1400: `input.files` is already narrowed by the caller to the files
+    // scanUnscannableFiles' own fetch attempt left unresolved, so this check
+    // does real work again in production for a genuine fetch failure
+    // (network error, binary, oversize) — not only for direct unit callers.
     out.push(capStatusDescription(`${UNSCANNABLE_FILE_FAILURE}${unscannable.length} file(s)`));
   }
-  // #1400: the caller's scanUnscannableFiles already resolved every file
-  // unscannableFiles would flag (blob fetched and merged into input.blobs, or
-  // a named per-file failure here) — pushed verbatim, same non-private gating
-  // as the leak scan itself.
-  for (const f of input.blobScanFailures ?? []) out.push(f);
   const leak = leakFailure(input.patterns, [...input.blobs, ...(input.commitMessages ?? [])]);
   if (leak !== null) out.push(leak);
   return out;

@@ -193,27 +193,29 @@ describe("mergePrecheckFailures: a private repo skips the leak scan", () => {
     expect(failures).toEqual([COMPARE_TRUNCATED_FAILURE, expect.stringContaining("#1")]);
   });
 
-  // #1400: scanUnscannableFiles' per-file failures ride in verbatim, same
-  // gating as the leak scan itself.
-  it("blobScanFailures land verbatim in the result (non-private)", () => {
+  // #1400/#1191: a file still unresolved after scanUnscannableFiles' own
+  // fetch attempt flows back through the EXISTING count-only unscannableFiles
+  // check via `files` — never a per-filename message (a filename can carry a
+  // denylisted term, #1191's own rule).
+  it("a file still unresolved after the blob-fetch attempt lands as the generic count-only failure (non-private)", () => {
     const failures = mergePrecheckFailures({
       title: "plain title",
       body: "",
       patterns: ["acmeclient"],
       blobs: [],
-      blobScanFailures: ["gate precheck: no diff to scan: big.json: fetch failed"],
+      files: [{ filename: "big.json", status: "modified", changes: 500 }],
     });
-    expect(failures).toEqual(["gate precheck: no diff to scan: big.json: fetch failed"]);
+    expect(failures).toEqual([`${UNSCANNABLE_FILE_FAILURE}1 file(s)`]);
   });
 
-  it("private:true drops blobScanFailures, same as it drops the leak scan", () => {
+  it("private:true drops the unresolved-file count check, same as it drops the leak scan", () => {
     const failures = mergePrecheckFailures({
       title: "plain title",
       body: "",
       patterns: ["acmeclient"],
       blobs: [],
       private: true,
-      blobScanFailures: ["gate precheck: no diff to scan: big.json: fetch failed"],
+      files: [{ filename: "big.json", status: "modified", changes: 500 }],
     });
     expect(failures).toEqual([]);
   });
@@ -337,24 +339,26 @@ describe("scanUnscannableFiles", () => {
     const files = [{ filename: "big.json", status: "modified", changes: 500 }];
     const fetchBlob = async (filename: string) => `contents of ${filename}`;
     const result = await scanUnscannableFiles(files, fetchBlob);
-    expect(result).toEqual({ blobs: ["contents of big.json"], failures: [] });
+    expect(result).toEqual({ blobs: ["contents of big.json"], unresolved: [] });
   });
 
-  it("a rejected fetch becomes a failures entry shaped like UNSCANNABLE_FILE_FAILURE + filename + reason", async () => {
+  // #1191: a rejected fetch must return ONLY the bare filename — never a
+  // formatted message naming the reason — so it can flow back through the
+  // existing count-only unscannableFiles check without ever carrying a
+  // denylisted term into a public-facing status description.
+  it("a rejected fetch names the bare filename in unresolved, never a formatted message", async () => {
     const files = [{ filename: "big.json", status: "modified", changes: 500 }];
     const fetchBlob = async () => { throw new Error("fetch big.json@headsha failed: oversized"); };
     const result = await scanUnscannableFiles(files, fetchBlob);
     expect(result.blobs).toEqual([]);
-    expect(result.failures).toEqual([
-      capStatusDescription(`${UNSCANNABLE_FILE_FAILURE}big.json: fetch big.json@headsha failed: oversized`),
-    ]);
+    expect(result.unresolved).toEqual(["big.json"]);
   });
 
-  it("a non-Error rejection still names the filename and the stringified reason", async () => {
+  it("a non-Error rejection still names the bare filename in unresolved", async () => {
     const files = [{ filename: "big.json", status: "modified", changes: 500 }];
     const fetchBlob = async () => { throw "boom"; };
     const result = await scanUnscannableFiles(files, fetchBlob);
-    expect(result.failures).toEqual([`${UNSCANNABLE_FILE_FAILURE}big.json: boom`]);
+    expect(result.unresolved).toEqual(["big.json"]);
   });
 
   it("never calls fetchBlob for a removed file or a pure rename/copy (changes: 0)", async () => {
@@ -368,7 +372,7 @@ describe("scanUnscannableFiles", () => {
     const fetchBlob = async (filename: string) => { calls.push(filename); return "x"; };
     const result = await scanUnscannableFiles(files, fetchBlob);
     expect(calls).toEqual([]);
-    expect(result).toEqual({ blobs: [], failures: [] });
+    expect(result).toEqual({ blobs: [], unresolved: [] });
   });
 
   it("calls fetchBlob once per unscannable file, in order", async () => {
