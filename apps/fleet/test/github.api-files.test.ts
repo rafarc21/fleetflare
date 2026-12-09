@@ -306,6 +306,90 @@ describe("fetchHeadBlobText", () => {
       expect(msg).toMatch(/not UTF-8 text|binary/);
     }
   });
+
+  // #1511 security review Finding 1: `path` is the PR author's own filename —
+  // a real git blob name, where `#`/`?` are legal bytes. Unencoded, `fetch()`'s
+  // own URL parser treats an embedded `#` as the start of a FRAGMENT (and a
+  // `?ref=` that follows it is swallowed into that same fragment), silently
+  // redirecting the actual HTTP request to a different file/ref than the one
+  // named — a leak scan over the WRONG file reports clean.
+  describe("path encoding and traversal (#1511 security review Finding 1)", () => {
+    it("percent-encodes a `#` in the filename, reaching the full, ref-qualified URL", async () => {
+      respond = () => new Response("clean contents\n", { status: 200 });
+      const text = await fetchHeadBlobText("tok", "o/r", "README.md#x.json", "a".repeat(40));
+      expect(text).toBe("clean contents\n");
+      expect(calls[0].url).toBe(`https://api.github.com/repos/o/r/contents/README.md%23x.json?ref=${"a".repeat(40)}`);
+    });
+
+    it("percent-encodes a `?` in the filename, never injecting an unintended query param", async () => {
+      respond = () => new Response("clean contents\n", { status: 200 });
+      const text = await fetchHeadBlobText("tok", "o/r", "weird?name.json", "main");
+      expect(text).toBe("clean contents\n");
+      expect(calls[0].url).toBe("https://api.github.com/repos/o/r/contents/weird%3Fname.json?ref=main");
+    });
+
+    it("rejects a `..` path segment before any fetch is attempted", async () => {
+      await expect(fetchHeadBlobText("tok", "o/r", "a/../b.json", "main")).rejects.toThrow(/invalid path/);
+      expect(calls).toHaveLength(0);
+    });
+
+    it("rejects a `.` path segment before any fetch is attempted", async () => {
+      await expect(fetchHeadBlobText("tok", "o/r", "a/./b.json", "main")).rejects.toThrow(/invalid path/);
+      expect(calls).toHaveLength(0);
+    });
+
+    it("rejects an empty path segment (a doubled slash) before any fetch is attempted", async () => {
+      await expect(fetchHeadBlobText("tok", "o/r", "a//b.json", "main")).rejects.toThrow(/invalid path/);
+      expect(calls).toHaveLength(0);
+    });
+  });
+
+  // #1511 security review Finding 1: GitHub's Contents API, when `path`
+  // resolves to a DIRECTORY, always answers a JSON array of entry objects —
+  // regardless of the Accept header sent. A fetch misrouted by the
+  // unescaped-fragment bug above would land on a directory rather than the
+  // intended file; this check catches that shape.
+  describe("directory-listing rejection (#1511 security review Finding 1)", () => {
+    it("rejects a directory-shaped JSON array response, naming the directory listing", async () => {
+      respond = () => Response.json([{ type: "dir", path: "x", name: "x", sha: "abc" }]);
+      await expect(fetchHeadBlobText("tok", "o/r", "some/dir", "main")).rejects.toThrow(/directory listing/);
+    });
+
+    it("rejects an EMPTY directory's JSON array response too", async () => {
+      respond = () => Response.json([]);
+      await expect(fetchHeadBlobText("tok", "o/r", "some/empty-dir", "main")).rejects.toThrow(/directory listing/);
+    });
+
+    it("does NOT reject an ordinary JSON object body as a directory listing", async () => {
+      const body = { hello: "world", items: [1, 2, 3] };
+      respond = () => Response.json(body);
+      const text = await fetchHeadBlobText("tok", "o/r", "big.json", "main");
+      expect(text).toBe(JSON.stringify(body));
+    });
+
+    it("does NOT reject an ordinary JSON array of plain values as a directory listing", async () => {
+      respond = () => Response.json([1, 2, 3]);
+      const text = await fetchHeadBlobText("tok", "o/r", "numbers.json", "main");
+      expect(text).toBe("[1,2,3]");
+    });
+  });
+
+  // #1511 security review Finding 2: a REGRESSION — ASCII-range UTF-16 text
+  // with no BOM decodes WITHOUT throwing under the existing strict-UTF-8
+  // decoder (every byte 0x00-0x7F is independently a valid single-byte UTF-8
+  // code point), into a string riddled with NUL characters the leak scan's
+  // contiguous-substring match never sees through.
+  describe("UTF-16/NUL rejection (#1511 security review Finding 2)", () => {
+    it("rejects ASCII-range UTF-16LE bytes with no BOM as binary — a NEW check, not the old strict-decode throw", async () => {
+      const bytes = new Uint8Array([0x73, 0x00, 0x65, 0x00, 0x63, 0x00, 0x72, 0x00, 0x65, 0x00, 0x74, 0x00]); // "secret" UTF-16LE
+      // Pin: the OLD decode path does NOT throw on these bytes — proves the
+      // fix below is a genuinely additional check, not a restatement of it.
+      expect(() => new TextDecoder("utf-8", { fatal: true }).decode(bytes)).not.toThrow();
+
+      respond = () => new Response(bytes.buffer, { status: 200 });
+      await expect(fetchHeadBlobText("tok", "o/r", "secret.txt", "main")).rejects.toThrow(/not UTF-8 text|binary/);
+    });
+  });
 });
 
 // Task 4 (P5a guardrails): the teardown learning harvest's write side

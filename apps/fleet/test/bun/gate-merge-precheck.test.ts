@@ -5,7 +5,7 @@ import { describe, expect, it } from "bun:test";
 import {
   CLOSING_KEYWORD_RE, closingKeywordFailure, leakFailure, mergePrecheckFailures,
   COMPARE_TRUNCATED_FAILURE, truncationFailure, addedLines, unscannableFiles, precheckBlobs, recheckFailures,
-  capStatusDescription, UNSCANNABLE_FILE_FAILURE, scanUnscannableFiles,
+  capStatusDescription, UNSCANNABLE_FILE_FAILURE, scanUnscannableFiles, UNSCANNABLE_TOTAL_BYTES_CAP,
 } from "../../src/gate/merge-precheck";
 
 const CLOSING = "closing keyword in PR title or body";
@@ -386,6 +386,44 @@ describe("scanUnscannableFiles", () => {
     const result = await scanUnscannableFiles(files, fetchBlob);
     expect(calls).toEqual(["one.png", "two.png", "three.png"]);
     expect(result.blobs).toEqual(["blob:one.png", "blob:two.png", "blob:three.png"]);
+  });
+
+  // #1511 security review Finding 3: COMPARE_FILE_CAP (api.ts) allows up to
+  // 300 changed files; worst case all 300 patchless, each up to the 1MB
+  // per-file cap = up to 300MB buffered/joined in one Worker invocation with
+  // no TOTAL cap. UNSCANNABLE_TOTAL_BYTES_CAP bounds that pathological case —
+  // a file skipped once the running total crosses it must still fail closed
+  // (land in `unresolved`), never a silently dropped file, and the skip must
+  // happen BEFORE the network call (fetchBlob never called for it).
+  describe("a total-byte cap across one precheck run (#1511 security review Finding 3)", () => {
+    it("skips fetchBlob for every file once the running total meets/exceeds the cap, failing them closed into unresolved", async () => {
+      const files = [
+        { filename: "one.json", status: "modified", changes: 500 },
+        { filename: "two.json", status: "modified", changes: 500 },
+        { filename: "three.json", status: "modified", changes: 500 },
+      ];
+      const calls: string[] = [];
+      // one.json alone meets the cap exactly, so two.json/three.json must be
+      // skipped entirely — never fetched, never dropped silently.
+      const bigText = "x".repeat(UNSCANNABLE_TOTAL_BYTES_CAP);
+      const fetchBlob = async (filename: string) => { calls.push(filename); return bigText; };
+      const result = await scanUnscannableFiles(files, fetchBlob);
+      expect(calls).toEqual(["one.json"]);
+      expect(result.blobs).toEqual([bigText]);
+      expect(result.unresolved).toEqual(["two.json", "three.json"]);
+    });
+
+    it("a running total comfortably under the cap fetches every file normally", async () => {
+      const files = [
+        { filename: "one.json", status: "modified", changes: 500 },
+        { filename: "two.json", status: "modified", changes: 500 },
+      ];
+      const calls: string[] = [];
+      const fetchBlob = async (filename: string) => { calls.push(filename); return "small contents"; };
+      const result = await scanUnscannableFiles(files, fetchBlob);
+      expect(calls).toEqual(["one.json", "two.json"]);
+      expect(result.unresolved).toEqual([]);
+    });
   });
 });
 

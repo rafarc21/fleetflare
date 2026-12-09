@@ -158,6 +158,10 @@ let bigJsonBlobResponse: () => Response = () => new Response("plain generated co
 // every pre-existing test; a private-repo test flips it to prove the
 // blob-fetch path (and the leak scan it feeds) never fires for one.
 let repoPrivate = false;
+// #1511 security review Finding 1: a patchless compare file whose name
+// carries a raw `#` — only added when a test opts in, so every pre-existing
+// test's compare stays exactly as before.
+let includeMaliciousFilenameFile = false;
 
 function json(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -244,6 +248,9 @@ function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Respon
         // #1400: a patchless file (GitHub omitted `patch`), only present when a
         // test opts in.
         ...(includeBigJsonFile ? [{ filename: "big.json", status: "modified", changes: 500 }] : []),
+        // #1511: a patchless file whose own filename carries a raw `#`, only
+        // present when a test opts in.
+        ...(includeMaliciousFilenameFile ? [{ filename: "README.md#x.json", status: "modified", changes: 500 }] : []),
       ],
       commits: [{
         commit: {
@@ -259,6 +266,22 @@ function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Respon
     // the compare, served back raw (same shape fetchRepoFile's raw media type
     // gets).
     return Promise.resolve(bigJsonBlobResponse());
+  }
+  if (method === "GET" && includeMaliciousFilenameFile) {
+    // #1511 security review Finding 1: mirrors what a REAL fetch() does with
+    // an unescaped `#`/`?` embedded in a URL — everything from `#` onward
+    // (including a `?ref=` that follows it) becomes the FRAGMENT and never
+    // reaches pathname/search. The OLD (buggy, unencoded) code built this
+    // exact request string, so a real fetch() resolving it would have landed
+    // HERE — the wrong file, no ref, serving clean content. The FIXED code
+    // percent-encodes the `#`, landing on the second branch below instead.
+    const parsed = new URL(url);
+    if (parsed.pathname === `/repos/${REPO}/contents/README.md` && parsed.search === "") {
+      return Promise.resolve(new Response("clean readme, wrong file entirely\n", { status: 200 }));
+    }
+    if (parsed.pathname === `/repos/${REPO}/contents/README.md%23x.json` && parsed.search === `?ref=${HEAD}`) {
+      return Promise.resolve(new Response("leaked acmeclient secret\n", { status: 200 }));
+    }
   }
   if (method === "GET" && /\/contents\/fleet\.json\?ref=/.test(url)) {
     // Every fleet.json read (the fleet repo's at HEAD, and the PR repo's at
@@ -317,6 +340,7 @@ beforeEach(() => {
   includeBigJsonFile = false;
   bigJsonBlobResponse = () => new Response("plain generated contents\n", { status: 200 });
   repoPrivate = false;
+  includeMaliciousFilenameFile = false;
   realFetch = globalThis.fetch;
   globalThis.fetch = mockFetch as unknown as typeof globalThis.fetch;
 });
@@ -1273,6 +1297,36 @@ describe("GateWorkflow.run() precheck via the Workflows engine (#1191)", () => {
       expect(out).toMatchObject({ state: "success", description: "no gated paths changed" });
       expect(recorded.some((r) =>
         r.method === "GET" && new RegExp(`/contents/big\\.json\\?ref=${HEAD}$`).test(r.url))).toBe(false);
+    } finally {
+      await instance.dispose();
+    }
+  }, 60_000);
+
+  // #1511 security review Finding 1: a PR-author-controlled filename carrying
+  // a raw `#` must not escape into fetch()'s own URL fragment — if the bug
+  // were still live, the request would land on the "wrong file, no ref"
+  // mock branch above (clean content, false GREEN). The fix must reach the
+  // correctly percent-encoded, ref-qualified URL, whose content leaks, and
+  // the run must go RED for it.
+  it("#1511: a filename containing a raw `#` reaches the correctly-encoded, ref-qualified URL, not a fetch-fragment-truncated one", async () => {
+    const e = workflowEnv();
+    e.GITHUB_TOKEN = "github_pat_TESTONLY_not_real";
+    e.GITHUB_REPO_AUTH = "";
+    e.FLEET_OPS_REPO = "acme/ops";
+    commitMessage = "clean";
+    titleFlipsOnRecheck = false;
+    includeMaliciousFilenameFile = true;
+
+    const instance = await introspectWorkflowInstance(e.GATE_WORKFLOW, "gate-precheck-blob-scan-hash-filename");
+    try {
+      await instance.modify(async (m) => { await m.disableSleeps(); });
+      await e.GATE_WORKFLOW.create({ id: "gate-precheck-blob-scan-hash-filename", params: { repo: REPO, pr: PR } });
+      await instance.waitForStatus("complete");
+
+      const out = await instance.getOutput() as { state: string; description?: string };
+      expect(out.state).toBe("failure");
+      expect(out.description).toContain("#1");
+      expect(out.description).not.toContain("no diff to scan");
     } finally {
       await instance.dispose();
     }
