@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { env, introspectWorkflowInstance } from "cloudflare:test";
 import type { Env } from "../src/env";
 import { planFingerprint, planUnionLegs, type PlanInput } from "../src/gate/fanout";
-import { CLOSING_KEYWORD_COMMIT_FAILURE, CLOSING_KEYWORD_FAILURE } from "../src/gate/merge-precheck";
+import { CLOSING_KEYWORD_COMMIT_FAILURE, CLOSING_KEYWORD_FAILURE, UNSCANNABLE_FILE_FAILURE } from "../src/gate/merge-precheck";
 import { GATE_STATUS_CONTEXT } from "../src/gate/status-post";
 
 const REPO = "acme/example";
@@ -154,6 +154,10 @@ let includeBigJsonFile = false;
 // #1400: the HEAD blob fetchHeadBlobText reads for big.json — clean text by
 // default, flipped to a leaky one in the leak-hit test.
 let bigJsonBlobResponse: () => Response = () => new Response("plain generated contents\n", { status: 200 });
+// #1400: base.repo.private, served on the getPullRequest GET. false for
+// every pre-existing test; a private-repo test flips it to prove the
+// blob-fetch path (and the leak scan it feeds) never fires for one.
+let repoPrivate = false;
 
 function json(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -175,7 +179,7 @@ function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Respon
     pullsCalls++;
     return Promise.resolve(json({
       number: PR, merged: false, merge_commit_sha: null, state: "open",
-      base: { ref: "main", repo: { full_name: REPO, private: false } },
+      base: { ref: "main", repo: { full_name: REPO, private: repoPrivate } },
       // #1388: head.repo is what getPullRequest's sameRepo derives from -- set
       // only when a test opts in (headSameRepo), so the gate-secrets-allowlist
       // step runs for real. A missing head.repo (every pre-existing test) keeps
@@ -312,6 +316,7 @@ beforeEach(() => {
   gateSecretsRaw = "{}";
   includeBigJsonFile = false;
   bigJsonBlobResponse = () => new Response("plain generated contents\n", { status: 200 });
+  repoPrivate = false;
   realFetch = globalThis.fetch;
   globalThis.fetch = mockFetch as unknown as typeof globalThis.fetch;
 });
@@ -1204,6 +1209,70 @@ describe("GateWorkflow.run() precheck via the Workflows engine (#1191)", () => {
       const post = recorded.find((r) => r.method === "POST" && /\/statuses\//.test(r.url));
       expect(post).toBeDefined();
       expect((post!.body as { description?: string }).description).not.toContain("no diff to scan");
+    } finally {
+      await instance.dispose();
+    }
+  }, 60_000);
+
+  // #1400/#1191: a blob-fetch failure (here, a 404 on the Contents API GET)
+  // leaves the file in scanUnscannableFiles' `unresolved`, which workflow.ts
+  // routes back through mergePrecheckFailures' existing count-only
+  // unscannableFiles check — the run still goes red end to end, naming the
+  // count, never the filename (#1191's own leak guard).
+  it("#1400: a blob-fetch failure (404) still fails closed through the count-only path", async () => {
+    const e = workflowEnv();
+    e.GITHUB_TOKEN = "github_pat_TESTONLY_not_real";
+    e.GITHUB_REPO_AUTH = "";
+    e.FLEET_OPS_REPO = "acme/ops";
+    commitMessage = "clean";
+    titleFlipsOnRecheck = false;
+    includeBigJsonFile = true;
+    bigJsonBlobResponse = () => new Response('{"message":"Not Found"}', { status: 404 });
+
+    const instance = await introspectWorkflowInstance(e.GATE_WORKFLOW, "gate-precheck-blob-scan-404");
+    try {
+      await instance.modify(async (m) => { await m.disableSleeps(); });
+      await e.GATE_WORKFLOW.create({ id: "gate-precheck-blob-scan-404", params: { repo: REPO, pr: PR } });
+      await instance.waitForStatus("complete");
+
+      const out = await instance.getOutput() as { state: string; description?: string };
+      expect(out.state).toBe("failure");
+      expect(out.description).toContain(UNSCANNABLE_FILE_FAILURE);
+      expect(out.description).toContain("1 file(s)");
+      expect(out.description).not.toContain("big.json");
+
+      const post = recorded.find((r) => r.method === "POST" && /\/statuses\//.test(r.url));
+      expect(post).toBeDefined();
+      expect((post!.body as { description?: string }).description).toContain(UNSCANNABLE_FILE_FAILURE);
+    } finally {
+      await instance.dispose();
+    }
+  }, 60_000);
+
+  // #1400: a confirmed-private repo must never fetch an unscannable file's
+  // HEAD blob at all — leaks cannot leave a private repo (the same reason
+  // the leak scan itself already skips it), so the network call is pure
+  // waste at best and a needless credential use at worst.
+  it("#1400: a confirmed-private repo never fetches the unscannable file's blob", async () => {
+    const e = workflowEnv();
+    e.GITHUB_TOKEN = "github_pat_TESTONLY_not_real";
+    e.GITHUB_REPO_AUTH = "";
+    e.FLEET_OPS_REPO = "acme/ops";
+    commitMessage = "clean";
+    titleFlipsOnRecheck = false;
+    includeBigJsonFile = true;
+    repoPrivate = true;
+
+    const instance = await introspectWorkflowInstance(e.GATE_WORKFLOW, "gate-precheck-blob-scan-private");
+    try {
+      await instance.modify(async (m) => { await m.disableSleeps(); });
+      await e.GATE_WORKFLOW.create({ id: "gate-precheck-blob-scan-private", params: { repo: REPO, pr: PR } });
+      await instance.waitForStatus("complete");
+
+      const out = await instance.getOutput() as { state: string; description?: string };
+      expect(out).toMatchObject({ state: "success", description: "no gated paths changed" });
+      expect(recorded.some((r) =>
+        r.method === "GET" && new RegExp(`/contents/big\\.json\\?ref=${HEAD}$`).test(r.url))).toBe(false);
     } finally {
       await instance.dispose();
     }
