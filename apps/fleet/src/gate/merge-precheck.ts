@@ -163,6 +163,14 @@ export function unscannableFiles(
  *  public-facing description on its own. */
 export interface BlobScanResult { blobs: string[]; unresolved: string[] }
 
+/** #1511 security review Finding 3: COMPARE_FILE_CAP (api.ts) allows up to
+ *  300 changed files; worst case all 300 are patchless, each up to
+ *  UNSCANNABLE_BLOB_MAX_BYTES (1MB) — up to 300MB buffered/joined in one
+ *  Worker invocation with no cap across the whole run. 8MB is generous for a
+ *  handful of genuinely large generated files while bounding the
+ *  pathological all-300-patchless case. */
+export const UNSCANNABLE_TOTAL_BYTES_CAP = 8 * 1_048_576; // 8MB
+
 /** #1400: instead of failing a patchless file closed outright, resolve its
  *  HEAD blob via the caller-injected fetchBlob — same dependency-injection
  *  seam closedCommitRefs' refState callback above already uses, so this file
@@ -180,9 +188,20 @@ export async function scanUnscannableFiles(
 ): Promise<BlobScanResult> {
   const blobs: string[] = [];
   const unresolved: string[] = [];
+  let totalBytes = 0;
   for (const filename of unscannableFiles(files)) {
+    // #1511 Finding 3: once the running total of already-fetched bytes meets
+    // or exceeds the cap, every remaining filename is skipped — no network
+    // call wasted on a file this run has no byte budget left to scan — but
+    // still fails CLOSED into `unresolved`, never silently dropped.
+    if (totalBytes >= UNSCANNABLE_TOTAL_BYTES_CAP) {
+      unresolved.push(filename);
+      continue;
+    }
     try {
-      blobs.push(await fetchBlob(filename));
+      const text = await fetchBlob(filename);
+      totalBytes += new TextEncoder().encode(text).length;
+      blobs.push(text);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       console.error(`gate precheck: blob fetch for ${filename} failed, leaving it unscannable`, reason);

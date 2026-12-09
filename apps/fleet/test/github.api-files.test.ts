@@ -384,7 +384,7 @@ describe("fetchHeadBlobText", () => {
       const bytes = new Uint8Array([0x73, 0x00, 0x65, 0x00, 0x63, 0x00, 0x72, 0x00, 0x65, 0x00, 0x74, 0x00]); // "secret" UTF-16LE
       // Pin: the OLD decode path does NOT throw on these bytes — proves the
       // fix below is a genuinely additional check, not a restatement of it.
-      expect(() => new TextDecoder("utf-8", { fatal: true }).decode(bytes)).not.toThrow();
+      expect(() => new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes)).not.toThrow();
 
       respond = () => new Response(bytes.buffer, { status: 200 });
       await expect(fetchHeadBlobText("tok", "o/r", "secret.txt", "main")).rejects.toThrow(/not UTF-8 text|binary/);
