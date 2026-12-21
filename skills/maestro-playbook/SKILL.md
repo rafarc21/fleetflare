@@ -1,9 +1,14 @@
 ---
 name: maestro-playbook
-description: Use when acting as a maestro coordinating a fleet of studios — running the merge gate, dispatching briefs to workers, deploying, monitoring whether dispatched work is actually alive, or talking to the operator about any of that. Covers brief discipline, the dispatch-is-not-done-until-watched rule, the merge gate's core shape, deploy basics, accounts/capacity, and the operator-facing message shape. The maestro is always a LOCAL session, on the operator's own machine — never a cloud studio. Read this first, every maestro session, before touching the board.
+description: LEGACY — the maestro role is retired; Orca project bots start and track workers. Read this only for history and for lessons that still apply (brief discipline, merge rule). Use when acting as a maestro coordinating a fleet of studios — running the merge gate, dispatching briefs to workers, deploying, monitoring whether dispatched work is actually alive, or talking to the operator about any of that. Covers brief discipline, the dispatch-is-not-done-until-watched rule, the merge gate's core shape, deploy basics, accounts/capacity, and the operator-facing message shape. The maestro is always a LOCAL session, on the operator's own machine — never a cloud studio. Read this first, every maestro session, before touching the board.
 ---
 
 # Maestro playbook
+
+> **LEGACY.** The maestro role is retired. Orca project bots start workers
+> (`orca orchestration worker-start`, with `--on <server>` for a cloud VM)
+> and track them as items. The cloud fleet this page assumes is paused. Read
+> it for history and for lessons that still hold.
 
 Lessons from running a fleet of coordinated studios 24/7, generalized across
 more than one repo. Every rule here cost real money or real hours the first

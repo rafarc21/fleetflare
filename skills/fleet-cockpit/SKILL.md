@@ -1,9 +1,15 @@
 ---
 name: fleet-cockpit
-description: Use when work should run in the cloud fleet rather than locally — spawning or attaching a studio, filing board tasks, checking what the fleet is doing, adopting an existing issue, or deciding between the fleet and a local studio. Covers `ff`, `fleet`, studio ids, and the traps that make a healthy fleet look broken. Read this before reaching for a local studio on anything that should outlive the laptop.
+description: LEGACY — the Cloudflare cloud fleet is paused; `ff` and `fleet` provisioning do not work. For cloud work, start a worker on a paired Orca server with `orca orchestration worker-start --on <server>`. Read this only for fleet history. Use when work should run in the cloud fleet rather than locally — spawning or attaching a studio, filing board tasks, checking what the fleet is doing, adopting an existing issue, or deciding between the fleet and a local studio. Covers `ff`, `fleet`, studio ids, and the traps that make a healthy fleet look broken. Read this before reaching for a local studio on anything that should outlive the laptop.
 ---
 
 # Fleet cockpit
+
+> **LEGACY.** The Cloudflare cloud fleet is paused. `ff`, `fleet spawn`,
+> `fleet provision` and the board fail. Cloud work now runs on a paired Orca
+> server (a cloud VM running `orca serve`): start it with
+> `orca orchestration worker-start --on <server>`. Each worker is an Orca
+> sidebar row. The rest of this page is history.
 
 The fleet runs Claude sessions in Cloudflare containers. They keep working
 when the laptop closes, and they carry guardrails a local session does not.
