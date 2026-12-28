@@ -804,7 +804,8 @@ procSuite("bunInstallRunningCmd — round 5 review, item 1 MUTANT PROOF: a long-
   // numbers again would just be guessing at a moving target.
   //
   // Fixed by removing the race entirely: the child below never resolves on
-  // its own (`await new Promise(() => {})`) and lives for exactly as long as
+  // its own (an open interval: since Bun 1.5 a bare never-settling top-level
+  // await exits 13 at once) and lives for exactly as long as
   // this test's own `finally { child.kill("SIGKILL") }` lets it — i.e. it is
   // now GUARANTEED to still be alive no matter how slow the scan runs. That
   // removes the "which side timed out" ambiguity entirely: the child can
@@ -829,7 +830,7 @@ procSuite("bunInstallRunningCmd — round 5 review, item 1 MUTANT PROOF: a long-
     // Never resolves on its own — lifetime is controlled entirely by this
     // test's own `finally` block below, so it cannot expire mid-scan no
     // matter how slow a loaded container's `/proc` walk gets.
-    const child = spawn("bun", ["-e", "await new Promise(() => {})"], { cwd: dir, stdio: "ignore" });
+    const child = spawn("bun", ["-e", "setInterval(() => {}, 60_000)"], { cwd: dir, stdio: "ignore" });
     try {
       const r = runSnippet({ script: preFixBunInstallRunningCmdRound4(dir), shell: "bash", sourced: true, timeout: 180_000 });
       expect(parseBunInstallRunning(r.stdout)).toBe(true); // the bug: over-blocks on ANY matching process
