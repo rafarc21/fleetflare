@@ -12,6 +12,7 @@ on:
       - 'skills/**'
       - 'fleet/blueprint/**'
       - 'scripts/**'
+      - '.github/workflows/fleet-check.yml'
   push:
     branches: [main]
     paths:
@@ -19,6 +20,7 @@ on:
       - 'skills/**'
       - 'fleet/blueprint/**'
       - 'scripts/**'
+      - '.github/workflows/fleet-check.yml'
   workflow_dispatch:
 
 defaults:
@@ -27,7 +29,12 @@ defaults:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: that label moved to 26.04 in November 2026
+    # and turned 31+ real-tmux and process tests red. 26.04 ships coreutils as
+    # one multi-call binary, so the tests' fake lead (a symlink named `claude`
+    # to `sleep`) exits at once. The shipped studio image is older still
+    # (Ubuntu 22.04, GNU coreutils); move this pin on purpose, not by surprise.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 

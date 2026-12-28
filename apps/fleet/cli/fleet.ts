@@ -19,7 +19,7 @@
  */
 import { constants as osConstants, homedir } from "node:os";
 import { join } from "node:path";
-import { statSync, unlinkSync } from "node:fs";
+import { statSync, unlinkSync, writeFileSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { parseFrame, resizeFrameFor } from "../src/studio/frames";
@@ -3511,44 +3511,57 @@ export async function withReapLock<T>(
   await mkdir(dirname(statePath), { recursive: true });
   const ownStart = await processStartTime(process.pid);
   const body = `${process.pid} ${new Date().toISOString()}${ownStart ? ` ${ownStart}` : ""}\n`;
-  const take = () => writeFile(lock, body, { flag: "wx" });
-  try {
-    await take();
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    const [, pidText, recordedStart] = /^(\d+) \S+(?: (.+))?$/.exec((await readFile(lock, "utf8")).trim()) ?? [];
-    const holderPid = pidText ? Number(pidText) : NaN;
-    const holder = Number.isInteger(holderPid) && holderPid > 0
-      ? await lockHolderState(holderPid, recordedStart ?? null)
-      : "unsure";
-    if (holder === "dead") {
-      log(`reclaimed reap lock from dead pid ${holderPid}`);
-    } else {
-      const age = Date.now() - (await stat(lock)).mtimeMs;
-      if (age < REAP_LOCK_STALE_MS) {
-        throw new Error(`another fleet reap holds ${lock} (${Math.round(age / 1000)}s old); refusing to run alongside it`);
+  let held = false;
+  // Synchronous on purpose: `held` flips in the same tick the file appears, so
+  // no signal handler can run between the two.
+  const take = () => {
+    writeFileSync(lock, body, { flag: "wx" });
+    held = true;
+  };
+  const acquire = async () => {
+    try {
+      take();
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      const [, pidText, recordedStart] = /^(\d+) \S+(?: (.+))?$/.exec((await readFile(lock, "utf8")).trim()) ?? [];
+      const holderPid = pidText ? Number(pidText) : NaN;
+      const holder = Number.isInteger(holderPid) && holderPid > 0
+        ? await lockHolderState(holderPid, recordedStart ?? null)
+        : "unsure";
+      if (holder === "dead") {
+        log(`reclaimed reap lock from dead pid ${holderPid}`);
+      } else {
+        const age = Date.now() - (await stat(lock)).mtimeMs;
+        if (age < REAP_LOCK_STALE_MS) {
+          throw new Error(`another fleet reap holds ${lock} (${Math.round(age / 1000)}s old); refusing to run alongside it`);
+        }
       }
+      await unlink(lock);
+      take();
     }
-    await unlink(lock);
-    await take();
-  }
+  };
   const refresh = async () => {
     const now = new Date();
     await utimes(lock, now, now);
   };
   // A signal's default action would skip `finally`, so the lock is removed
   // here, synchronously, and the process exits with the shell's 128+N code.
+  // Installed before the lock exists: a signal landing right after it was
+  // created would otherwise leave it behind.
   const onSignal = (signal: NodeJS.Signals) => {
-    try { unlinkSync(lock); } catch { /* already gone */ }
+    if (held) {
+      try { unlinkSync(lock); } catch { /* already gone */ }
+    }
     process.exit(128 + osConstants.signals[signal]);
   };
   const signals = ["SIGINT", "SIGTERM"] as const;
   for (const signal of signals) process.on(signal, onSignal);
   try {
+    await acquire();
     return await fn(refresh);
   } finally {
     for (const signal of signals) process.off(signal, onSignal);
-    await unlink(lock).catch(() => {});
+    if (held) await unlink(lock).catch(() => {});
   }
 }
 
