@@ -196,15 +196,14 @@ GitHub Actions runs natively on this repository — four workflows:
 
 | Workflow | Trigger | What it runs |
 |---|---|---|
-| [`check`](../.github/workflows/fleet-check.yml) | PR/push touching `apps/fleet/**`, `skills/**`, `fleet/blueprint/**` or `scripts/**` | `bun install`, `bun run check` (types, all tsconfig projects), `bun run test` (vitest-pool-workers), `bun run bun-test` (container-level; the job installs tmux and Chromium first) |
+| [`check`](../.github/workflows/fleet-check.yml) | every PR, no path filter; push to `main` touching `apps/fleet/**`, `skills/**`, `fleet/blueprint/**`, `scripts/**` or the workflow file | `bun install`, `bun run check` (types, all tsconfig projects), `bun run test` (vitest-pool-workers), `bun run bun-test` (container-level; the job installs tmux and Chromium first) |
 | [`english`](../.github/workflows/english-check.yml) | every PR/push, no path filter, so no file is exempt | `bun run apps/fleet/scripts/english-check.ts` |
 | [`one-way-door`](../.github/workflows/one-way-door.yml) | every PR, no path filter; no push trigger (there is no PR to label on push to `main`) | `apps/fleet/scripts/merge-danger.ts`'s `classify()` against the PR's diff; applies or removes the `one-way-door` PR label accordingly — see below |
 | [`sensors`](../.github/workflows/sensors.yml) | hourly cron (`17 * * * *`) + `workflow_dispatch` | record-only sensors — rewrites the pinned "fleet: sensor burn log" issue with main-only fleet-check failures (last 50 runs), known-flaky count and dampener state; files no tasks, gates nothing (issue #187) |
 
-A PR whose diff touches none of `check`'s watched paths never triggers that
-workflow at all — no `check` run appears for it on that commit, unlike a path
-match, which always does. `english` has no path filter, so every commit gets
-one. Read a PR's status the normal way:
+`main` requires `check` and `english`. Both run on every PR, docs-only
+included: a required check that never runs blocks the merge forever. Read a
+PR's status the normal way:
 
 ```bash
 gh pr checks <pr-number>
