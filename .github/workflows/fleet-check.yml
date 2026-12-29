@@ -1,18 +1,14 @@
 name: Fleet Check
 
-# Runs on every PR/push that touches the fleet worker. Two lanes: the vitest
+# Runs on every PR, and on pushes to main that touch the fleet worker. Two lanes: the vitest
 # suite (runs in workerd — no filesystem/child_process, source-text assertions
 # only) and bun-test (executes the shell studio-bringup.sh emits, in
 # containers — the only lane that catches a broken hook).
 
 on:
+  # No paths filter here: `check` is a required status on main. A filtered-out
+  # PR never gets the status, so GitHub waits for it forever.
   pull_request:
-    paths:
-      - 'apps/fleet/**'
-      - 'skills/**'
-      - 'fleet/blueprint/**'
-      - 'scripts/**'
-      - '.github/workflows/fleet-check.yml'
   push:
     branches: [main]
     paths:

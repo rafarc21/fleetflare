@@ -5,7 +5,7 @@ invocation only. Identity watcher = piece (d), separate, not here.
 
 ## Verify before arming
 
-1. `gate/verdict` green on the PR head sha — not the branch tip, the sha.
+1. `check` and `english` green on the PR head sha — not the branch tip, the sha.
 2. No closing keyword in PR title or body (`close/fix/resolve #N`). Precheck
    turns the gate red on one. Regex: `(^|[^a-z])(close[sd]?|fix(es|ed)?|resolve[sd]?) #[0-9]`.
 3. `--match-head-commit` value equals the PR head sha, character for character.
@@ -20,7 +20,7 @@ gh pr merge <pr> --auto --squash \
 
 Why each flag:
 
-- `--auto`: defers merge until `gate/verdict` (and every other required
+- `--auto`: defers merge until `check` and `english` (and every other required
   context) green. Merge happens when GitHub sees the head green, no human
   awake needed.
 - `--squash`: one commit on the base. No merge-bubble in history, bisect
