@@ -53,3 +53,5 @@ piece (d).
 Precheck runs before the gate's skip return. Missing denylist, denylist with
 zero patterns, scanner error, or a precheck step crash: red verdict
 ("gate precheck: ..." / "gate precheck failed closed"), never a silent pass.
+
+Throwaway line. Proves check runs on doc-only PR.
