@@ -6,6 +6,7 @@
  * `ego-browser nodejs` invocation. Spawned on demand by client.ts
  * (ensureDaemonAlive) -- never run directly by a user script.
  */
+import childProcess, { type ChildProcess } from "node:child_process";
 import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { chromium, errors, type Browser, type BrowserContext, type CDPSession, type Page as PwPage } from "playwright-core";
@@ -40,7 +41,9 @@ process.on("unhandledRejection", (err) => log(`unhandledRejection: ${err instanc
 // ---------------------------------------------------------------------------
 // Browser: launched once, lazily, on the first call that actually needs it
 // (not every daemon start needs a browser -- e.g. a bare listTaskSpaces()
-// on an empty registry doesn't), and reused for the daemon's whole life.
+// on an empty registry doesn't), and reused until it ends. A browser that
+// ends (killed, crashed, disconnected) is dropped, so the next call that
+// needs one launches a fresh one -- see watchBrowser() below.
 // ---------------------------------------------------------------------------
 // Overridable via EGO_BROWSER_CHROMIUM_PATH, same override-via-env style as
 // paths.ts's EGO_BROWSER_HOME -- lets a test point this at a deliberately-
@@ -83,11 +86,107 @@ const LAUNCH_TIMEOUT_MS = Number(process.env.EGO_BROWSER_LAUNCH_TIMEOUT_MS?.trim
 const CLOSE_KILL_MS = Number(process.env.EGO_BROWSER_LAUNCH_CLOSE_KILL_MS?.trim()) || 0;
 
 let browserPromise: Promise<Browser> | undefined;
-/** The real Chromium OS pid, once known -- see process-reap.ts's
- * findDirectChildPid(). Read by shutdown()'s SIGKILL backstop and logged
- * for ego-browser-idle-shutdown-container.test.ts (board #36) to check the
+
+/** How a browser ended. Shared by reference with every space it took down,
+ * so an exit code that arrives after the disconnect still reaches them. */
+interface BrowserEnd {
+  detail: string;
+}
+
+/** The live browser and its real Chromium OS pid, once known. The pid is
+ * read by shutdown()'s SIGKILL backstop and logged for
+ * ego-browser-idle-shutdown-container.test.ts (board #36) to check the
  * honest zombie-vs-alive signal against post-shutdown. */
-let browserPid: number | undefined;
+let current: { browser: Browser; pid: number | undefined } | undefined;
+
+/** Spaces lost with their browser, so a call on an old page can say why. */
+const lostSpaces = new Map<number, { name: string; end: BrowserEnd }>();
+
+/** A browser that ended while a call was opening a space: worth one retry,
+ * unlike a missing binary or a launch timeout. */
+class BrowserEndedError extends Error {}
+
+// Every chromium process Playwright spawns here, kept for the daemon's whole
+// life. Two reasons:
+// - Playwright has no public way to reach the process behind a Browser (see
+//   findDirectChildPid()'s comment); this gives the exact pid and exit status.
+// - Bun before 1.4 closes a child's extra stdio pipes a second time when its
+//   dead ChildProcess is garbage-collected (oven-sh/bun#47561). By then a
+//   relaunched chromium owns the same fd numbers, so that close cuts its
+//   control pipe and it silently exits. Referenced handles are never
+//   collected. The cost is one small object per launch.
+const chromiumProcesses: ChildProcess[] = [];
+const realSpawn = childProcess.spawn;
+childProcess.spawn = ((...args: Parameters<typeof realSpawn>) => {
+  const child = realSpawn(...args);
+  chromiumProcesses.push(child);
+  return child;
+}) as typeof realSpawn;
+
+function describeExit(code: number | null, signal: string | null): string {
+  return signal ? `signal ${signal}` : `exit code ${code}`;
+}
+
+/** Playwright launches chromium detached, i.e. as its own process group's
+ * leader, so this also takes the zygote/renderer children with it. */
+function killBrowserGroup(pid: number | undefined): void {
+  if (pid === undefined) return;
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    // Nothing left in the group -- fine, this is the expected case. A
+    // zombie still counts as a member, so killing one is a no-op success.
+  }
+}
+
+// The disconnect usually arrives a moment before the exit status does. Past
+// this wait the process is still running without a connection: useless, so it
+// is killed instead of being left behind.
+const EXIT_WAIT_MS = 2000;
+
+/**
+ * Drops `browser` from the cache, and its spaces from the registry, the
+ * moment it disconnects or its process exits -- whichever comes first.
+ */
+function watchBrowser(browser: Browser, child: ChildProcess | undefined, pid: number | undefined): void {
+  const end: BrowserEnd = { detail: "exit status unknown" };
+  let dropped = false;
+  let finished = false;
+
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    log(`browser ended, pid ${pid ?? "unknown"}, ${end.detail}`);
+    killBrowserGroup(pid);
+  };
+  const drop = () => {
+    if (dropped) return;
+    dropped = true;
+    if (current?.browser === browser) {
+      current = undefined;
+      browserPromise = undefined;
+    }
+    for (const space of registry.list()) {
+      if (space.context.browser() !== browser) continue;
+      registry.remove(space.spaceId);
+      lostSpaces.set(space.spaceId, { name: space.name, end });
+    }
+    // The space count can reach zero here with no request around to arm
+    // the idle timer.
+    scheduleIdleCheck();
+  };
+
+  browser.once("disconnected", () => {
+    drop();
+    setTimeout(finish, EXIT_WAIT_MS);
+  });
+  child?.once("exit", (code, signal) => {
+    end.detail = describeExit(code, signal);
+    drop();
+    finish();
+  });
+}
+
 function getBrowser(): Promise<Browser> {
   if (!browserPromise) {
     // Logged once per actual re-entry into this branch (never on a cache
@@ -115,8 +214,20 @@ function getBrowser(): Promise<Browser> {
         ...(CLOSE_KILL_MS > 0 ? { __testHookBrowserCloseTimeout: CLOSE_KILL_MS } : {}),
       })
       .then((browser) => {
-        browserPid = findDirectChildPid(process.pid, { chromiumBinaryName: basename(CHROMIUM_PATH) });
-        log(`browser launched, pid ${browserPid ?? "unknown"}`);
+        // Launches never overlap (browserPromise), so the last one is ours.
+        const child = chromiumProcesses.at(-1);
+        const pid = child?.pid ?? findDirectChildPid(process.pid, { chromiumBinaryName: basename(CHROMIUM_PATH) });
+        log(`browser launched, pid ${pid ?? "unknown"}`);
+        // Ended before anyone could watch it: its events already fired.
+        const exited = child !== undefined && (child.exitCode !== null || child.signalCode !== null);
+        if (exited || !browser.isConnected()) {
+          const detail = exited ? describeExit(child.exitCode, child.signalCode) : "exit status unknown";
+          log(`browser ended, pid ${pid ?? "unknown"}, ${detail}`);
+          killBrowserGroup(pid);
+          throw new BrowserEndedError(`browser ended right after launch (${detail})`);
+        }
+        current = { browser, pid };
+        watchBrowser(browser, child, pid);
         return browser;
       })
       .catch((err) => {
@@ -134,6 +245,15 @@ function getBrowser(): Promise<Browser> {
             `ego-browser: chromium failed to start within ${LAUNCH_TIMEOUT_MS}ms -- likely container resource/memory pressure, check ${paths.logFile} and the studio's available memory`,
             { cause: err },
           );
+        }
+        // Playwright appends the browser's own log to a launch error:
+        // "<launched>" means the process did start, then ended before it
+        // was usable. Without it (e.g. a missing binary) nothing ever ran.
+        const ended = err instanceof Error && /<launched> pid=(\d+)/.exec(err.message);
+        if (ended) {
+          const exit = /<process did exit: ([^>]*)>/.exec(err.message)?.[1] ?? "exit status unknown";
+          log(`browser ended during launch, pid ${ended[1]}, ${exit}`);
+          throw new BrowserEndedError(`browser ended during launch (${exit})`, { cause: err });
         }
         throw err;
       });
@@ -192,6 +312,8 @@ const CLOSE_TIMEOUT_MS = 5000;
 
 async function shutdown(reason: string): Promise<void> {
   log(`shutting down: ${reason}`);
+  // Read before close(): the browser's own end clears `current`.
+  const browserPid = current?.pid;
   if (browserPromise) {
     // `.then(...)` only runs on a successful launch -- the `.catch(() =>
     // {})` swallows either a launch failure OR a close failure, so this
@@ -215,20 +337,10 @@ async function shutdown(reason: string): Promise<void> {
   // created, close() settled cleanly, or CLOSE_TIMEOUT_MS fired instead
   // because close() never returned. raceWithTimeout() only bounds the
   // WAIT; it does not know or claim the browser process actually died, so
-  // this backstop still checks/kills for real every time. browserPid stays
-  // undefined on the launch-failure path (no process ever spawned), so
-  // this is a no-op there.
-  if (browserPid !== undefined) {
-    try {
-      process.kill(browserPid, "SIGKILL");
-    } catch {
-      // Already gone -- fine, this is the expected case. Note this does
-      // NOT mean "already exited" throws ESRCH: a zombie (exited but not
-      // yet reaped by its parent) still occupies a valid PID table entry,
-      // so kill(2) on a zombie succeeds as a no-op. ESRCH is only thrown
-      // once the pid is fully reaped and its slot recycled.
-    }
-  }
+  // this backstop still kills for real every time. browserPid is undefined
+  // when no browser is up (launch failed, or it already ended), so this is a
+  // no-op there.
+  killBrowserGroup(browserPid);
   rmSync(paths.pidFile, { force: true });
   rmSync(paths.sockFile, { force: true });
   process.exit(0);
@@ -245,9 +357,51 @@ function scheduleIdleCheck(overrideMs?: number): void {
   idleShutdown.schedule(overrideMs);
 }
 
+function lostSpaceMessage(spaceId: number | undefined): string | undefined {
+  const lost = spaceId === undefined ? undefined : lostSpaces.get(spaceId);
+  return lost && `ego-browser: browser ended (${lost.end.detail}), space "${lost.name}" is gone, create it again`;
+}
+
+/**
+ * Reuse-or-create a space on a live browser. If the browser ends underneath
+ * (during launch or newContext()), tries once more with a fresh one, then
+ * gives up: a browser that keeps dying must surface, not loop.
+ */
+async function openSpace(nameOrId: string | number): Promise<TaskSpaceRecord<PwPage, BrowserContext>> {
+  const attempt = async () => {
+    const browser = await getBrowser();
+    try {
+      const space = await registry.resolve(nameOrId, () => browser.newContext());
+      lostSpaces.delete(space.spaceId);
+      return space;
+    } catch (err) {
+      if (browser.isConnected()) throw err;
+      throw new BrowserEndedError("browser ended while creating a context", { cause: err });
+    }
+  };
+  try {
+    return await attempt();
+  } catch (err) {
+    if (!(err instanceof BrowserEndedError)) throw err;
+    log(`opening space "${nameOrId}": ${err.message}, retrying once`);
+  }
+  try {
+    return await attempt();
+  } catch (err) {
+    if (!(err instanceof BrowserEndedError)) throw err;
+    throw new Error(
+      `ego-browser: browser ended twice while opening space "${nameOrId}" -- last: ${err.message}. ` +
+        `Likely container resource/memory pressure, check ${paths.logFile}`,
+      { cause: err },
+    );
+  }
+}
+
 async function resolveSpace(spaceId: number): Promise<TaskSpaceRecord<PwPage, BrowserContext>> {
   const space = registry.get(spaceId);
-  if (!space) throw new Error(`ego-browser: no task space ${spaceId} (finished, or never created)`);
+  if (!space) {
+    throw new Error(lostSpaceMessage(spaceId) ?? `ego-browser: no task space ${spaceId} (finished, or never created)`);
+  }
   return space;
 }
 
@@ -353,8 +507,7 @@ const methods: Record<string, Handler> = {
     // a new space") but has no effect here -- browser profile selection is
     // a genuinely separate feature from profiles() (loud-fail, not Tier1),
     // not a silent partial implementation of it.
-    const browser = await getBrowser();
-    const space = await registry.resolve(params.nameOrId, () => browser.newContext());
+    const space = await openSpace(params.nameOrId);
     return { spaceId: space.spaceId, name: space.name };
   },
 
@@ -396,7 +549,9 @@ const methods: Record<string, Handler> = {
     }
     if (receipt.spaceClosed) {
       await space.context.close().catch(() => {});
-      registry.remove(space.spaceId);
+      // Same id only: the browser may have ended during the closes above and
+      // the space been created again meanwhile.
+      if (registry.get(space.spaceId) === space) registry.remove(space.spaceId);
     }
     return { retained: receipt.retained, closed: receipt.closed };
   },
@@ -587,7 +742,9 @@ async function handleRequest(socket: Bun.Socket, req: RpcRequest): Promise<void>
     const result = await handler(req.params);
     socket.write(encodeMessage({ id: req.id, result: result ?? null }));
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    // A call in flight when the browser ends rejects with Playwright's own
+    // generic "has been closed"; say what happened to the space instead.
+    const message = lostSpaceMessage((req.params as { spaceId?: number } | undefined)?.spaceId) ?? (err instanceof Error ? err.message : String(err));
     log(`method ${req.method} failed: ${message}`);
     socket.write(encodeMessage({ id: req.id, error: { message } }));
   } finally {
